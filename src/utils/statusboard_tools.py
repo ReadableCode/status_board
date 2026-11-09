@@ -780,7 +780,7 @@ def fetch_github_prs(panel):
     Every open PR the token's account is waiting on or waited for, across all
     repos the token can see (search-wide - no per-repo config): PRs whose
     review is requested, PRs already reviewed (badged "waiting on author" when
-    the account's latest review requested changes and nothing was pushed
+    the account's latest review requested changes or commented and nothing was pushed
     since), and the account's own open PRs with their aggregate review status.
     """
     token = resolve_secret(panel, "token_env")
@@ -843,7 +843,7 @@ def fetch_github_prs(panel):
         head_sha = (detail.get("head") or {}).get("sha")
         if head_sha:
             checks[url] = _github_checks(api, headers, repo, head_sha, ignore)
-        if review_states.get(url, {}).get(login) != "CHANGES_REQUESTED":
+        if review_states.get(url, {}).get(login) not in ("CHANGES_REQUESTED", "COMMENTED"):
             continue
         reviewers = [user.get("login") for user in detail.get("requested_reviewers", [])]
         reviewed_sha = review_commits.get(url, {}).get(login)
@@ -1056,17 +1056,15 @@ def classify_github_prs(login, requested, reviewed, mine, review_states, rereque
     - my UNSUBMITTED draft review (state PENDING): flagged loudest - a draft
       is invisible to the author, so until I hit "Submit review" nobody knows
       I responded and everyone is waiting on everyone;
-    - review requested and I have not blocked it - including re-requests
-      and new pushes after my changes-requested review, marked so I know
-      it's round two;
-    - reviewed with only a comment and no pending request: soft state, shown
-      so it isn't forgotten.
+    - review requested and I have not reviewed it yet - including
+      re-requests and new pushes after my changes-requested or commented
+      review, marked so I know it's round two.
     others' PRs / not ready - nothing for me to do yet, and why:
     - any of the above with a failed check (the review workflow skips red
       CI: the author has work to do that will change the diff);
-    - "changes requested" by me, not re-requested (a team-level request
-      matches the search without putting me back personally) and nothing
-      pushed since: waiting on the AUTHOR;
+    - "changes requested" or commented by me, not re-requested (a
+      team-level request matches the search without putting me back
+      personally) and nothing pushed since: waiting on the AUTHOR;
     - someone else's draft.
     my PRs / open - with the aggregate verdict of everyone else's reviews;
     my PRs / drafts.
@@ -1092,19 +1090,23 @@ def classify_github_prs(login, requested, reviewed, mine, review_states, rereque
         if my_state == "PENDING":
             bucket, badge, style = unsubmitted, "✏", "bold red"
             note = "UNSUBMITTED draft review - the author can't see it"
-        elif my_state == "CHANGES_REQUESTED" and url in rerequested:
-            bucket, badge, style, note = ready, "●", "bold cyan", "re-requested after your changes"
-        elif my_state == "CHANGES_REQUESTED" and url in updated_since:
-            bucket, badge, style, note = ready, "●", "bold cyan", "updated since your changes - re-review?"
+        elif my_state in ("CHANGES_REQUESTED", "COMMENTED") and url in rerequested:
+            bucket, badge, style, note = ready, "●", "bold cyan", f"re-requested after your {_my_review_noun(my_state)}"
+        elif my_state in ("CHANGES_REQUESTED", "COMMENTED") and url in updated_since:
+            bucket, badge, style = ready, "●", "bold cyan"
+            note = f"updated since your {_my_review_noun(my_state)} - re-review?"
         elif my_state == "CHANGES_REQUESTED":
             waiting.append(
                 _github_row(item, "✋", "bold yellow", "you requested changes", pr_checks, GROUP_OTHERS, SUB_NOT_READY)
             )
             continue
+        elif my_state == "COMMENTED":
+            waiting.append(
+                _github_row(item, "💬", "dim", "you commented", pr_checks, GROUP_OTHERS, SUB_NOT_READY)
+            )
+            continue
         elif is_requested:
             bucket, badge, style, note = ready, "●", "bold cyan", None
-        elif my_state == "COMMENTED":
-            bucket, badge, style, note = ready, "💬", "dim", "you commented"
         else:
             continue
         if bucket is ready and pr_checks and pr_checks["red"]:
@@ -1129,6 +1131,11 @@ def classify_github_prs(login, requested, reviewed, mine, review_states, rereque
     if unsubmitted:
         summary = f"{len(unsubmitted)} UNSUBMITTED · {summary}"
     return rows, summary
+
+
+def _my_review_noun(state):
+    """How a re-review note names my earlier review: "changes" or "comments"."""
+    return "changes" if state == "CHANGES_REQUESTED" else "comments"
 
 
 def pr_summary(ready, not_ready, own, own_drafts):
@@ -1244,8 +1251,62 @@ def fetch_bitbucket_prs(panel):
         sha = ((pr.get("source") or {}).get("commit") or {}).get("hash")
         if sha:
             checks[pr["links"]["html"]["href"]] = _bitbucket_checks(workspace, repo, sha, auth, ignore)
-    rows, summary = classify_bitbucket_prs(uuid, found, checks)
+    # Bitbucket keeps my vote (or my bare "participated" entry after a
+    # comment) for good, so it only settles a PR until the author pushes:
+    # any non-merge commit dated after my participation puts it back in front
+    # of me. Approved PRs stay dropped, matching the github_prs panel.
+    updated_since = set()
+    for repo, pr in found:
+        me = _bitbucket_my_participation(uuid, pr)
+        if not me or not me.get("participated_on") or me.get("state") == "approved" or pr.get("draft"):
+            continue
+        if (pr.get("author") or {}).get("uuid") == uuid:
+            continue
+        reviewed_at = _parse_iso(me["participated_on"])
+        if _bitbucket_commits_after(workspace, repo, pr["id"], reviewed_at, auth):
+            updated_since.add(pr["links"]["html"]["href"])
+    rows, summary = classify_bitbucket_prs(uuid, found, checks, updated_since)
     return PanelResult(True, "links", rows, f"{summary} ({workspace})")
+
+
+def _bitbucket_my_participation(uuid, pr):
+    """My participants entry on the PR, or None."""
+    for participant in pr.get("participants") or []:
+        if (participant.get("user") or {}).get("uuid") == uuid:
+            return participant
+    return None
+
+
+def _bitbucket_my_state(uuid, pr):
+    """My vote, "commented" for a participation with no vote, or None if I have not taken part."""
+    participation = _bitbucket_my_participation(uuid, pr) or {}
+    return participation.get("state") or ("commented" if participation.get("participated_on") else None)
+
+
+def _parse_iso(stamp):
+    return datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+
+
+def _bitbucket_commits_after(workspace, repo, pr_id, reviewed_at, auth):
+    """
+    Non-merge commits on the PR dated after ``reviewed_at``. A merge of the
+    base branch changes nothing I read, so merge commits are not counted.
+    """
+    count = 0
+    url = (
+        f"{BITBUCKET_API}/repositories/{workspace}/{repo}/pullrequests/{pr_id}/commits"
+        "?pagelen=50&fields=next,values.date,values.parents.hash"
+    )
+    while url:
+        response = requests.get(url, auth=auth, timeout=DEFAULT_HTTP_TIMEOUT)
+        if response.status_code != 200:
+            return 0
+        payload = response.json()
+        for commit in payload.get("values", []):
+            if len(commit.get("parents") or []) < 2 and _parse_iso(commit["date"]) > reviewed_at:
+                count += 1
+        url = payload.get("next")
+    return count
 
 
 def _bitbucket_checks(workspace, repo, sha, auth, ignore=()):
@@ -1287,23 +1348,28 @@ def _bitbucket_involves(uuid, pr):
     return any(reviewer.get("uuid") == uuid for reviewer in pr.get("reviewers") or [])
 
 
-def classify_bitbucket_prs(uuid, found, checks=None):
+def classify_bitbucket_prs(uuid, found, checks=None, updated_since=frozenset()):
     """
     Turn (repo_slug, pr) pairs into ordered, badged, grouped link rows - the
     Bitbucket counterpart of classify_github_prs, using the same badges and
     groups so both panels read the same way. ``checks`` maps PR url to its
-    summarize_checks() result. Groups, in display order:
+    summarize_checks() result. ``updated_since`` is the set of PR urls with
+    non-merge commits after my comment or changes-requested vote - the
+    author pushed, so it is back in front of me. Groups, in display order:
 
-    - others' PRs / ready for review: review requested, I have not voted, no
-      failed check;
-    - others' PRs / not ready: a failed check, or I requested changes
-      (waiting on the AUTHOR), or someone else's draft;
+    - others' PRs / ready for review: review requested and I have not
+      commented or voted, or pushed to since my comments or requested
+      changes; no failed check;
+    - others' PRs / not ready: a failed check, or I requested changes or
+      commented and nothing was pushed since (waiting on the AUTHOR), or
+      someone else's draft;
     - my PRs / open, with the aggregate verdict of everyone else's votes;
     - my PRs / drafts.
 
     PRs I already approved are dropped (nothing is waited on). Bitbucket has
-    no "commented" participant state, so there is no equivalent of the GitHub
-    💬 row, and no unsubmitted-draft-review state to flag.
+    no "commented" participant state: a participants entry of mine with
+    ``participated_on`` set and no vote means I commented, shown as the
+    GitHub 💬 row. There is no unsubmitted-draft-review state to flag.
     """
     checks = checks or {}
     ready, red, waiting, their_drafts, own, own_drafts = [], [], [], [], [], []
@@ -1329,19 +1395,28 @@ def classify_bitbucket_prs(uuid, found, checks=None):
                 GROUP_MINE, SUB_OPEN,
             ))
             continue
-        my_state = next(
-            (p.get("state") for p in participants if (p.get("user") or {}).get("uuid") == uuid), None
-        )
+        my_state = _bitbucket_my_state(uuid, pr)
         if my_state == "approved":
             continue
-        if my_state == "changes_requested":
+        url = pr["links"]["html"]["href"]
+        note = None
+        if my_state in ("changes_requested", "commented") and url in updated_since:
+            noun = "changes" if my_state == "changes_requested" else "comments"
+            note = f"updated since your {noun} - re-review?"
+        elif my_state == "changes_requested":
             waiting.append(_bitbucket_row(
                 repo, pr, "✋", "bold yellow", "you requested changes", pr_checks, GROUP_OTHERS, SUB_NOT_READY
             ))
-        elif pr_checks and pr_checks["red"]:
-            red.append(_bitbucket_row(repo, pr, "●", "bold cyan", None, pr_checks, GROUP_OTHERS, SUB_NOT_READY))
+            continue
+        elif my_state == "commented":
+            waiting.append(_bitbucket_row(
+                repo, pr, "💬", "dim", "you commented", pr_checks, GROUP_OTHERS, SUB_NOT_READY
+            ))
+            continue
+        if pr_checks and pr_checks["red"]:
+            red.append(_bitbucket_row(repo, pr, "●", "bold cyan", note, pr_checks, GROUP_OTHERS, SUB_NOT_READY))
         else:
-            ready.append(_bitbucket_row(repo, pr, "●", "bold cyan", None, pr_checks, GROUP_OTHERS, SUB_READY))
+            ready.append(_bitbucket_row(repo, pr, "●", "bold cyan", note, pr_checks, GROUP_OTHERS, SUB_READY))
     rows = ready + red + waiting + their_drafts + own + own_drafts
     summary = pr_summary(len(ready), len(red) + len(waiting) + len(their_drafts), len(own), len(own_drafts))
     return rows, summary

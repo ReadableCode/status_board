@@ -468,7 +468,7 @@ def test_classify_github_prs_buckets_and_order():
     fresh = gh_item("acme/app", 1)                # requested, no review from me -> needs review
     blocked = gh_item("acme/app", 2)              # requested again, but my latest review = CR -> on author
     reviewed_cr = gh_item("acme/app", 3)          # not requested anymore, my review = CR -> on author
-    soft = gh_item("acme/app", 4)                 # only commented -> soft bucket
+    soft = gh_item("acme/app", 4)                 # only commented, nothing pushed since -> on author
     approved = gh_item("acme/app", 5)             # I approved, nothing pending -> dropped
     my_open = gh_item("acme/app", 6, author="me")
     states = {
@@ -483,16 +483,16 @@ def test_classify_github_prs_buckets_and_order():
     )
     assert [(r["badge"], r["url"]) for r in rows] == [
         ("●", fresh["html_url"]),
-        ("💬", soft["html_url"]),
         ("✋", blocked["html_url"]),
         ("✋", reviewed_cr["html_url"]),
+        ("💬", soft["html_url"]),
         ("⬆", my_open["html_url"]),
     ]
-    assert summary == "2 ready · 2 not ready · 1 yours"
+    assert summary == "1 ready · 3 not ready · 1 yours"
     assert "your PR · ✓ approved" in rows[-1]["meta"]
     assert [(r["group"], r["subgroup"]) for r in rows] == [
         (GROUP_OTHERS, SUB_READY),
-        (GROUP_OTHERS, SUB_READY),
+        (GROUP_OTHERS, SUB_NOT_READY),
         (GROUP_OTHERS, SUB_NOT_READY),
         (GROUP_OTHERS, SUB_NOT_READY),
         (GROUP_MINE, SUB_OPEN),
@@ -592,6 +592,24 @@ def test_classify_github_prs_rerequest_returns_to_needs_review():
     assert rows[0]["badge"] == "●"
     assert "re-requested after your changes" in rows[0]["meta"]
     assert summary == "1 ready · 0 not ready · 0 yours"
+
+
+def test_classify_github_prs_commented_waits_until_pushed_or_rerequested():
+    pr = gh_item("acme/app", 16)
+    states = {pr["html_url"]: {"me": "COMMENTED"}}
+    # commented, nothing pushed, still matched by a team request -> waiting on author
+    rows, summary = statusboard_tools.classify_github_prs("me", [pr], [pr], [], states)
+    assert (rows[0]["badge"], rows[0]["subgroup"]) == ("💬", SUB_NOT_READY)
+    assert summary == "0 ready · 1 not ready · 0 yours"
+    # author pushed since my comments -> back to needs review
+    rows, summary = statusboard_tools.classify_github_prs(
+        "me", [], [pr], [], states, updated_since={pr["html_url"]}
+    )
+    assert (rows[0]["badge"], rows[0]["subgroup"]) == ("●", SUB_READY)
+    assert "updated since your comments" in rows[0]["meta"]
+    # author explicitly re-requested me -> back to needs review
+    rows, _ = statusboard_tools.classify_github_prs("me", [pr], [pr], [], states, {pr["html_url"]})
+    assert "re-requested after your comments" in rows[0]["meta"]
 
 
 def test_classify_github_prs_pushed_since_returns_to_needs_review():
@@ -834,6 +852,63 @@ def test_classify_bitbucket_prs_buckets_and_order():
     assert "your PR · ✓ approved" in rows[-1]["meta"]
     assert rows[0]["text"] == "repo#1  PR 1"
     assert [r["subgroup"] for r in rows] == [SUB_READY, SUB_NOT_READY, SUB_OPEN]
+
+
+def test_classify_bitbucket_prs_commented_waits_until_pushed():
+    me = "{me}"
+    commented = bb_pr(30, participants=[{"user": {"uuid": me}, "state": None,
+                                         "participated_on": "2026-07-14T10:00:00+00:00"}])
+    listed_only = bb_pr(31, participants=[{"user": {"uuid": me}, "state": None, "participated_on": None}])
+    url = commented["links"]["html"]["href"]
+    rows, summary = statusboard_tools.classify_bitbucket_prs(me, [("repo", commented), ("repo", listed_only)])
+    assert [(r["badge"], r["url"], r["subgroup"]) for r in rows] == [
+        ("●", listed_only["links"]["html"]["href"], SUB_READY),   # reviewer who has not taken part yet
+        ("💬", url, SUB_NOT_READY),
+    ]
+    assert "you commented" in rows[1]["meta"]
+    assert summary == "1 ready · 1 not ready · 0 yours"
+    rows, _ = statusboard_tools.classify_bitbucket_prs(me, [("repo", commented)], updated_since={url})
+    assert (rows[0]["badge"], rows[0]["subgroup"]) == ("●", SUB_READY)
+    assert "updated since your comments" in rows[0]["meta"]
+
+
+def test_fetch_bitbucket_prs_counts_non_merge_commits_after_my_comment(monkeypatch):
+    me = "{me}"
+    joined = {"user": {"uuid": me}, "state": None, "participated_on": "2026-07-14T10:00:00+00:00"}
+    quiet = bb_pr(40, reviewers=[{"uuid": me}], participants=[joined])
+    pushed = bb_pr(41, reviewers=[{"uuid": me}], participants=[joined])
+    commits = {
+        40: [{"date": "2026-07-13T09:00:00+00:00", "parents": [{}]},          # before my comment
+             {"date": "2026-07-15T09:00:00+00:00", "parents": [{}, {}]}],     # merge of base, not new work
+        41: [{"date": "2026-07-15T09:00:00Z", "parents": [{}]}],
+    }
+
+    class FakeResponse:
+        status_code = 200
+
+        def __init__(self, payload):
+            self.payload = payload
+
+        def json(self):
+            return self.payload
+
+    def fake_get(url, **kwargs):
+        if url.endswith("/user"):
+            return FakeResponse({"uuid": me})
+        if "/commits?" in url:
+            return FakeResponse({"values": commits[int(url.split("/pullrequests/")[1].split("/")[0])]})
+        return FakeResponse({"values": [quiet, pushed]})
+
+    monkeypatch.setattr(statusboard_tools.requests, "get", fake_get)
+    monkeypatch.setattr(statusboard_tools, "resolve_secret", lambda panel, key: "x")
+    result = statusboard_tools.fetch_bitbucket_prs(
+        {"name": "bb", "type": "bitbucket_prs", "workspace": "ws", "repos": ["repo"],
+         "username_env": "U", "app_password_env": "P"}
+    )
+    assert [(row["badge"], row["url"]) for row in result.body] == [
+        ("●", pushed["links"]["html"]["href"]),
+        ("💬", quiet["links"]["html"]["href"]),
+    ]
 
 
 def test_classify_bitbucket_prs_own_pr_verdicts():
