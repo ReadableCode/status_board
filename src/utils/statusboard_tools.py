@@ -1207,6 +1207,19 @@ def _github_sso_blocked_orgs(api, headers):
     return blocked
 
 
+def _bitbucket_status_hint(code):
+    """
+    The status code plus who owns it. Only 401/403 mean the credentials; a 5xx
+    is Bitbucket's own (an outage answers 503 even to unauthenticated calls),
+    so it must not send me off to rotate a working app password.
+    """
+    if code in (401, 403):
+        return f"{code} (bad app password?)"
+    if code >= 500:
+        return f"{code} (Bitbucket-side, not your app password)"
+    return str(code)
+
+
 def fetch_bitbucket_prs(panel):
     """
     Open PRs that involve the app-password's account - either as a reviewer or
@@ -1227,7 +1240,7 @@ def fetch_bitbucket_prs(panel):
     auth = (resolve_secret(panel, "username_env"), resolve_secret(panel, "app_password_env"))
     user_response = requests.get(f"{BITBUCKET_API}/user", auth=auth, timeout=DEFAULT_HTTP_TIMEOUT)
     if user_response.status_code != 200:
-        return PanelResult.error(f"Bitbucket /user returned {user_response.status_code} (bad app password?)")
+        return PanelResult.error(f"Bitbucket /user returned {_bitbucket_status_hint(user_response.status_code)}")
     uuid = user_response.json()["uuid"]
     workspace = panel["workspace"]
     repos = panel.get("repos") or _bitbucket_workspace_repos(workspace, auth)
@@ -1241,7 +1254,8 @@ def fetch_bitbucket_prs(panel):
         }
         response = requests.get(url, params=params, auth=auth, timeout=DEFAULT_HTTP_TIMEOUT)
         if response.status_code != 200:
-            return PanelResult.error(f"Bitbucket {workspace}/{repo} returned {response.status_code}")
+            hint = _bitbucket_status_hint(response.status_code)
+            return PanelResult.error(f"Bitbucket {workspace}/{repo} returned {hint}")
         for pr in response.json().get("values", []):
             if _bitbucket_involves(uuid, pr):
                 found.append((repo, pr))

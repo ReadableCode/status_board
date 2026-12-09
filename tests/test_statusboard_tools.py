@@ -1334,4 +1334,25 @@ def test_site_grid_never_runs_past_the_width():
         assert all(len(line) <= width for line in render_plain(SiteGrid(rows), width))
 
 
+def test_fetch_bitbucket_prs_blames_the_app_password_only_on_401_403(monkeypatch):
+    """A 5xx is Bitbucket's outage, not the credentials."""
+
+    class FakeResponse:
+        def __init__(self, status_code):
+            self.status_code = status_code
+
+    monkeypatch.setattr(statusboard_tools, "resolve_secret", lambda panel, key: "x")
+    panel = {"name": "bb", "type": "bitbucket_prs", "workspace": "ws", "repos": ["repo"],
+             "username_env": "U", "app_password_env": "P"}
+
+    def message(code):
+        monkeypatch.setattr(statusboard_tools.requests, "get", lambda *a, **k: FakeResponse(code))
+        return statusboard_tools.fetch_bitbucket_prs(panel).body
+
+    assert message(503) == "Bitbucket /user returned 503 (Bitbucket-side, not your app password)"
+    assert message(401) == "Bitbucket /user returned 401 (bad app password?)"
+    assert message(403) == "Bitbucket /user returned 403 (bad app password?)"
+    assert message(404) == "Bitbucket /user returned 404"
+
+
 # %%
