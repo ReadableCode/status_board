@@ -222,6 +222,8 @@ def _validate_panel(panel, config_path):
         )
     if panel.get("log_link"):
         _validate_log_link(panel, config_path)
+    if panel.get("alert_pattern") is not None:
+        _validate_alert_pattern(panel, config_path)
     if panel["type"] == "http_checks":
         _validate_sites(panel, config_path)
     if panel.get("ignore_checks") is not None:
@@ -275,6 +277,23 @@ def _validate_sites(panel, config_path):
                 raise ValueError(f"{prefix}: site expect must be a status code or list of codes: {site['url']}")
     if panel.get("jump") and not panel.get("host"):
         raise ValueError(f"{prefix}: jump needs a host to hop to")
+
+
+def _validate_alert_pattern(panel, config_path):
+    """
+    ``alert_pattern`` flags an ssh_command panel like a down site: a regex
+    matched against each line of the output (colors stripped), and any match
+    gives the panel a red border while its rows still render.
+    """
+    prefix = f"Statusboard panel '{panel['name']}' in {config_path}"
+    if panel["type"] != "ssh_command":
+        raise ValueError(f"{prefix}: alert_pattern is only supported on ssh_command panels")
+    if not isinstance(panel["alert_pattern"], str) or not panel["alert_pattern"]:
+        raise ValueError(f"{prefix}: alert_pattern must be a non-empty regex string")
+    try:
+        re.compile(panel["alert_pattern"])
+    except re.error as error:
+        raise ValueError(f"{prefix}: alert_pattern does not compile: {error}")
 
 
 def _validate_log_link(panel, config_path):
@@ -431,7 +450,22 @@ def fetch_ssh_command(panel, credentials_root, local_hostname=""):
     stats = None
     if panel.get("host_stats"):
         output, stats = _split_host_stats(output)
-    return PanelResult(True, "ansi", output, f"exit {completed.returncode}", stats=stats)
+    summary = f"exit {completed.returncode}"
+    alerts = count_alert_lines(output, panel.get("alert_pattern"))
+    if alerts:
+        summary += f" · {alerts} alert{'s' if alerts > 1 else ''}"
+    return PanelResult(True, "ansi", output, summary, stats=stats, alert=alerts > 0)
+
+
+ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def count_alert_lines(output, pattern):
+    """How many output lines match the panel's alert_pattern, matched on the text without its colors."""
+    if not pattern:
+        return 0
+    compiled = re.compile(pattern)
+    return sum(1 for line in ANSI_ESCAPE.sub("", output).splitlines() if compiled.search(line))
 
 
 def curl_argv(site, max_time, devnull=os.devnull):

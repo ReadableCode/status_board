@@ -22,7 +22,7 @@ from utils.statusboard_tools import (
 # Authoring order for wizard-written panels, so the generated YAML reads like
 # the hand-written examples (name/type first, connection, then behavior).
 FIELD_ORDER = (
-    "name", "type", "host", "jump", "command", "host_stats", "log_link", "sites", "max_time",
+    "name", "type", "host", "jump", "command", "host_stats", "log_link", "alert_pattern", "sites", "max_time",
     "token_env", "search", "workspace", "repos", "username_env", "app_password_env",
     "env_file", "browser", "interval", "timeout", "note",
 )
@@ -173,6 +173,22 @@ def _prompt_ssh_fields(panel, target, credentials_root, console):
         "add a log_link (click an output row to follow its log)?", default=False, console=console
     ):
         panel["log_link"] = _prompt_log_link(console)
+    if panel.get("command") and Confirm.ask(
+        "add an alert_pattern (red border when an output line matches)?", default=False, console=console
+    ):
+        panel["alert_pattern"] = _prompt_alert_pattern(console)
+
+
+def _prompt_alert_pattern(console):
+    from rich.prompt import Prompt
+
+    while True:
+        pattern = Prompt.ask("alert_pattern (regex matched against each output line)", console=console)
+        try:
+            re.compile(pattern)
+            return pattern
+        except re.error as error:
+            console.print(f"[red]pattern does not compile: {error}[/red]")
 
 
 def _prompt_log_link(console):

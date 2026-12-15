@@ -212,6 +212,40 @@ def test_fetch_ssh_command_missing_stats_line_leaves_output_untouched(tmp_path, 
     assert result.stats is None
 
 
+def test_fetch_ssh_command_alert_pattern_flags_matching_rows(tmp_path, monkeypatch):
+    repo = make_credentials_repo(tmp_path, "acme", hosts=ACME_HOSTS)
+    panel = dict(SSH_PANEL, alert_pattern=r"^● FAIL", _base_dir=repo)
+    rows = "\x1b[31m\x1b[1m●\x1b[0m FAIL  backup\n\x1b[32m●\x1b[0m ok    sync\n"
+    monkeypatch.setattr(statusboard_tools.subprocess, "run", make_fake_run(rows))
+    result = statusboard_tools.fetch_ssh_command(panel, str(tmp_path))
+    assert result.ok and result.alert
+    assert result.summary == "exit 0 · 1 alert"
+    assert "backup" in result.body
+
+
+def test_fetch_ssh_command_alert_pattern_without_match_is_quiet(tmp_path, monkeypatch):
+    repo = make_credentials_repo(tmp_path, "acme", hosts=ACME_HOSTS)
+    panel = dict(SSH_PANEL, alert_pattern=r"^● FAIL", _base_dir=repo)
+    monkeypatch.setattr(statusboard_tools.subprocess, "run", make_fake_run("● ok    sync\n0 failed\n"))
+    result = statusboard_tools.fetch_ssh_command(panel, str(tmp_path))
+    assert not result.alert
+    assert result.summary == "exit 0"
+
+
+@pytest.mark.parametrize(
+    "panel, match",
+    [
+        (dict(SSH_PANEL, alert_pattern="("), "alert_pattern does not compile"),
+        (dict(SSH_PANEL, alert_pattern=""), "non-empty regex string"),
+        ({"name": "x", "type": "github_prs", "token_env": "T", "alert_pattern": "x"}, "only supported on ssh_command"),
+    ],
+)
+def test_alert_pattern_validation(tmp_path, panel, match):
+    make_credentials_repo(tmp_path, "acme", panels=[panel])
+    with pytest.raises(ValueError, match=match):
+        statusboard_tools.load_panels(str(tmp_path))
+
+
 def test_parse_host_stats_garbled_line_returns_none():
     assert statusboard_tools._parse_host_stats("@@STATS@@ load=1,2,3 cpu=4 mem=1/2 disk=oops") is None
     assert statusboard_tools._parse_host_stats("@@STATS@@ load=1,2 cpu=4 mem=1/2 disk=/:1/2") is None

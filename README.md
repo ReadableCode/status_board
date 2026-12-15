@@ -47,8 +47,8 @@ in config order.
   runs over plain `ssh`, with the jump chain built from the host inventories.
   When the board runs on the target or jump machine itself, the hop or the
   ssh call is skipped.
-- A panel whose fetch fails, or that finds a site down or a Claude limit at
-  100%, gets a red border. Its subtitle carries a one-line summary and the
+- A panel whose fetch fails, or that finds a site down, a Claude limit at
+  100%, or an output line matching its `alert_pattern`, gets a red border. Its subtitle carries a one-line summary and the
   time of the last fetch.
 - A two-line key at the bottom of the board explains the PR badges and check
   marks.
@@ -246,6 +246,18 @@ live; `tail -F` keeps following across log rotation. Press `esc` or `q`
 to return to the board (the remote tail is killed on exit). `--once` output
 is unaffected: a terminal can't host the follow pane, so the rows stay
 plain text there.
+
+#### `alert_pattern`: red border when a row says something is wrong
+
+```yaml
+  alert_pattern: '^● FAIL'
+```
+
+A regex matched against each line of the output, with its colors
+stripped. When any line matches, the panel gets the same red border a down
+site or a used-up Claude limit gives it, its rows still render, and the
+subtitle counts the matching lines (`exit 0 · 2 alerts`). Without it, an
+`ssh_command` panel is only red when the ssh call itself fails.
 
 ### `http_checks`: is each site up?
 

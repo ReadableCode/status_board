@@ -20,6 +20,7 @@
   log_link:                  # optional: click a row to live-follow its log
     pattern: '^[●○] \S+ +(\S+)'          # first capture group = the job token
     command: "tail -n 200 -F ~/logs/{job}.log"
+  alert_pattern: '^● FAIL'   # optional: red border when any output line matches (colors stripped)
   interval: 300              # seconds between refreshes (default 300 for ssh_command)
   timeout: 90                # optional ssh timeout, default 60
 
