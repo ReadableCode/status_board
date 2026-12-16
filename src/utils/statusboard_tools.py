@@ -10,6 +10,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from urllib.parse import urlparse
 
 import requests
 import yaml
@@ -254,10 +255,13 @@ def _validate_ignore_checks(panel, config_path):
 
 def _validate_sites(panel, config_path):
     """
-    ``sites`` is a non-empty list of ``{url, name?, expect?, insecure?}``
-    mappings: ``expect`` is the status code (or list of codes) that counts as
-    up (default: any 2xx/3xx), ``insecure`` skips certificate verification
-    for self-signed internal hosts. An optional ``host``/``jump`` pair moves
+    ``sites`` is a non-empty list of ``{url, name?, expect?, insecure?,
+    resolve?, group?, link?}`` mappings: ``expect`` is the status code (or
+    list of codes) that counts as up (default: any 2xx/3xx), ``insecure``
+    skips certificate verification for self-signed internal hosts,
+    ``resolve`` pins the url's host name to that IPv4 address (the box the
+    check is about, whatever DNS says today), ``group`` puts the row under
+    that header, and ``link`` is what a click opens instead of the url. An optional ``host``/``jump`` pair moves
     the probe to that machine (through the usual ssh chain) - a jump without
     a host has nothing to hop to.
     """
@@ -275,6 +279,13 @@ def _validate_sites(panel, config_path):
             codes = expect if isinstance(expect, list) else [expect]
             if not codes or not all(isinstance(code, int) and not isinstance(code, bool) for code in codes):
                 raise ValueError(f"{prefix}: site expect must be a status code or list of codes: {site['url']}")
+        resolve = site.get("resolve")
+        if resolve is not None and not re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", str(resolve)):
+            raise ValueError(f"{prefix}: site resolve must be an IPv4 address: {site['url']}")
+        if site.get("link") is not None and not re.match(r"https?://", str(site["link"])):
+            raise ValueError(f"{prefix}: site link must start with http:// or https://: {site['link']}")
+        if site.get("group") is not None and not isinstance(site["group"], str):
+            raise ValueError(f"{prefix}: site group must be a string: {site['url']}")
     if panel.get("jump") and not panel.get("host"):
         raise ValueError(f"{prefix}: jump needs a host to hop to")
 
@@ -481,6 +492,10 @@ def curl_argv(site, max_time, devnull=os.devnull):
     argv = ["curl", "-sS", "-o", devnull, "--max-time", str(max_time)]
     if site.get("insecure"):
         argv.append("-k")
+    if site.get("resolve"):
+        parsed = urlparse(str(site["url"]))
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        argv += ["--resolve", f"{parsed.hostname}:{port}:{site['resolve']}"]
     argv += ["-w", f"{HTTP_CHECK_MARKER} %{{http_code}} %{{time_total}}\\n", str(site["url"])]
     return argv
 
@@ -579,7 +594,8 @@ def http_check_rows(sites, checks):
             "badge": badge,
             "badge_style": badge_style,
             "text": site_label(site),
-            "url": str(site["url"]),
+            "url": str(site.get("link") or site["url"]),
+            "group": site.get("group"),
             "tail": status,
             "tail_style": tail_style,
             "dim": False,

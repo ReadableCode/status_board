@@ -324,8 +324,20 @@ class SiteGrid:
         self.tui = tui
 
     def __rich_console__(self, console, options):
-        down = [row for row in self.rows if row["badge"] != "✓"]
-        up = [row for row in self.rows if row["badge"] == "✓"]
+        # rows carrying a group render under that header, groups in the
+        # order they first appear; each group lays out on its own
+        groups = list(dict.fromkeys(row.get("group") for row in self.rows))
+        for index, group in enumerate(groups):
+            rows = [row for row in self.rows if row.get("group") == group]
+            if group:
+                if index:
+                    yield Text("")
+                yield Text(group, style="bold")
+            yield from self._grid(rows, options)
+
+    def _grid(self, rows, options):
+        down = [row for row in rows if row["badge"] != "✓"]
+        up = [row for row in rows if row["badge"] == "✓"]
         if down:
             label_width = max(len(row["text"]) for row in down)
             for row in down:
@@ -349,7 +361,11 @@ class SiteGrid:
             yield line
 
     def __rich_measure__(self, console, options):
-        narrowest = max((site_cell(row, len(row["text"])).cell_len for row in self.rows), default=1)
+        narrowest = max(
+            [site_cell(row, len(row["text"])).cell_len for row in self.rows]
+            + [len(row["group"]) for row in self.rows if row.get("group")],
+            default=1,
+        )
         return Measurement(min(narrowest, options.max_width), options.max_width)
 
 

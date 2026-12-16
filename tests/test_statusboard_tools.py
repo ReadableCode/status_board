@@ -1108,6 +1108,9 @@ SITES_PANEL = {"name": "acme_sites", "type": "http_checks", "sites": SITES}
         ({"name": "x", "type": "http_checks", "sites": [{"url": "http://x", "expect": "200"}]}, "status code"),
         ({"name": "x", "type": "http_checks", "sites": [{"url": "http://x", "expect": [200, True]}]}, "status code"),
         ({"name": "x", "type": "http_checks", "sites": [{"url": "http://x"}], "jump": "j"}, "jump needs a host"),
+        ({"name": "x", "type": "http_checks", "sites": [{"url": "http://x", "resolve": "box"}]}, "IPv4"),
+        ({"name": "x", "type": "http_checks", "sites": [{"url": "http://x", "link": "x"}]}, "link must start"),
+        ({"name": "x", "type": "http_checks", "sites": [{"url": "http://x", "group": 3}]}, "group must be"),
         ({"name": "x", "type": "http_checks", "sites": [{"url": "http://x"}], "host_stats": True}, "only supported"),
     ],
 )
@@ -1135,6 +1138,26 @@ def test_curl_argv_flags_and_marker():
     assert fmt.endswith("%{http_code} %{time_total}\\n")
     assert "-k" not in statusboard_tools.curl_argv(SITES[1], 10)
     assert statusboard_tools.curl_argv(SITES[1], 10)[3] == os.devnull
+
+
+def test_curl_argv_resolve_pins_the_host_to_the_address():
+    def pinned(url):
+        argv = statusboard_tools.curl_argv({"url": url, "resolve": "10.0.0.5"}, 10)
+        return argv[argv.index("--resolve") + 1]
+
+    assert pinned("http://app.example.test/") == "app.example.test:80:10.0.0.5"
+    assert pinned("https://app.example.test/health") == "app.example.test:443:10.0.0.5"
+    assert pinned("http://app.example.test:8080/") == "app.example.test:8080:10.0.0.5"
+    assert "--resolve" not in statusboard_tools.curl_argv(SITES[0], 10)
+
+
+def test_http_check_rows_carry_group_and_link():
+    sites = [{"url": "http://app.example.test/", "name": "app", "group": "box-a 10.0.0.5",
+              "link": "http://10.0.0.5:5001/"}, {"url": "http://other.example.test/"}]
+    checks = [{"code": 200, "seconds": 0.01, "error": None}] * 2
+    rows, _, _ = statusboard_tools.http_check_rows(sites, checks)
+    assert rows[0]["group"] == "box-a 10.0.0.5" and rows[0]["url"] == "http://10.0.0.5:5001/"
+    assert rows[1]["group"] is None and rows[1]["url"] == "http://other.example.test/"
 
 
 def test_http_checks_command_one_block_per_site():
@@ -1390,3 +1413,18 @@ def test_fetch_bitbucket_prs_blames_the_app_password_only_on_401_403(monkeypatch
 
 
 # %%
+
+
+def test_site_grid_puts_each_group_under_its_header():
+    from src.status_board import SiteGrid
+
+    rows = [dict(site_row("app dev"), group="box-a"), dict(site_row("app prod"), group="box-b"),
+            dict(site_row("web dev", up=False, tail="DOWN · 404 · unexpected status 404"), group="box-a")]
+    assert render_plain(SiteGrid(rows), 80) == [
+        "box-a",
+        "✗ web dev  DOWN · 404 · unexpected status 404",
+        "✓ app dev  200 · 14ms",
+        "",
+        "box-b",
+        "✓ app prod  200 · 14ms",
+    ]
