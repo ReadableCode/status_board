@@ -101,7 +101,8 @@ class PanelResult:
     kind is "ansi" (body: raw terminal text to render as-is), "links"
     (body: list of {"text", "url", "meta"} rows the TUI turns into clickable
     lines), "sites" (one row per checked site: status dot, status, name,
-    ip:port and linked domain, see http_check_rows) or "claude_usage" (body: the
+    ip:port and, when it points at that box, the linked domain, see
+    http_check_rows) or "claude_usage" (body: the
     probe's report dict). A failed
     fetch has ok=False and the error text in body. stats is the parsed
     host-stats dict when the panel collects them (None otherwise, or when the
@@ -579,29 +580,22 @@ def group_addresses(sites):
     return addresses
 
 
-def domain_notes(sites, dns):
+def domains_here(sites, dns):
     """
-    Per site, where its domain points when that is NOT the box the row sits
-    under: "→ <box>" (the group's first field), "→ <ip>" for an address no
-    group claims, "→ no record" when it does not resolve, else None. Rows
-    without a group or without a domain get None.
+    Per site, whether its domain points at the box the row sits under: True
+    when its DNS answer is one of that group's addresses, False when it
+    points anywhere else or does not resolve, None when there is nothing to
+    judge by (no group, or the name was not looked up).
     """
     addresses = group_addresses(sites)
-    notes = []
+    here = []
     for site in sites:
         host = urlparse(str(site["url"])).hostname or ""
         if not site.get("group") or host not in dns:
-            notes.append(None)
-            continue
-        ips = set(dns[host])
-        if not ips:
-            notes.append("→ no record")
-        elif ips & addresses.get(site["group"], set()):
-            notes.append(None)
+            here.append(None)
         else:
-            owners = [group.split(" · ")[0] for group, here in addresses.items() if ips & here]
-            notes.append("→ " + (", ".join(owners) if owners else ", ".join(sorted(ips))))
-    return notes
+            here.append(bool(set(dns[host]) & addresses.get(site["group"], set())))
+    return here
 
 
 def split_site_blocks(output):
@@ -674,18 +668,18 @@ def site_endpoint(site):
     return f"{address}:{port}"
 
 
-def http_check_rows(sites, checks, notes=None):
+def http_check_rows(sites, checks, here=None):
     """
     Turn per-site probe results into rows and a summary. Returns (rows,
     summary, down_count). Each row leads with a status dot like the cron
     board, then the bare status, the name, the ``ip:port`` it was checked at
-    (plain text) and its domain (the link, opening the site's url), with
-    ``note`` saying where that domain points when it is another box. A down
+    (plain text) and its domain (the link, opening the site's url) - left
+    out when ``here`` says DNS sends that domain to another box. A down
     row carries curl's reason, if any, in ``reason``.
     """
-    notes = notes or [None] * len(sites)
+    here = here or [None] * len(sites)
     rows, down = [], 0
-    for site, check, note in zip(sites, checks, notes):
+    for site, check, points_here in zip(sites, checks, here):
         up = site_is_up(site, check)
         if up:
             status = f"{check['code']} · {check['seconds'] * 1000:.0f}ms"
@@ -693,7 +687,7 @@ def http_check_rows(sites, checks, notes=None):
             down += 1
             status = f"DOWN · {check['code']}" if check["code"] else "DOWN"
         host = urlparse(str(site["url"])).hostname or ""
-        has_domain = bool(host) and not IPV4.fullmatch(host)
+        has_domain = bool(host) and not IPV4.fullmatch(host) and points_here is not False
         rows.append({
             "up": up,
             "badge": "●",
@@ -704,7 +698,6 @@ def http_check_rows(sites, checks, notes=None):
             "endpoint": site_endpoint(site),
             "domain": host if has_domain else None,
             "url": str(site["url"]),
-            "note": note,
             "reason": None if up else check["error"],
             "group": site.get("group"),
             "dim": False,
@@ -771,7 +764,7 @@ def fetch_http_checks(panel, credentials_root, local_hostname=""):
         outputs = split_site_blocks(completed.stdout)
         dns = parse_dns_blocks(completed.stdout)
     checks = [parse_http_check(outputs.get(index, "")) for index in range(len(sites))]
-    rows, summary, down = http_check_rows(sites, checks, domain_notes(sites, dns))
+    rows, summary, down = http_check_rows(sites, checks, domains_here(sites, dns))
     if panel.get("host"):
         summary += f" · from {panel['host']}"
     return PanelResult(True, "sites", rows, summary, alert=down > 0)

@@ -291,8 +291,8 @@ def site_line(row, widths, browser=None, tui=False):
     """
     One http_checks row, status first like the cron board: the dot, the bare
     status, the name, the ``ip:port`` it was checked at (plain text), then
-    its domain as the link, with where that domain points when it is another
-    box, and curl's reason on a down row.
+    its domain as the link when that domain points at this box, and curl's
+    reason on a down row.
     """
     text = Text(no_wrap=True, overflow="crop")
     text.append(f"{row['badge']} ", style=row["badge_style"])
@@ -303,10 +303,8 @@ def site_line(row, widths, browser=None, tui=False):
     if row["domain"]:
         text.append("  ")
         # pad outside the link so the underline stops at the domain
-        text.append(row["domain"], style=link_style(dict(row, dim=bool(row["note"])), browser, tui))
+        text.append(row["domain"], style=link_style(row, browser, tui))
         text.append(" " * (widths["domain"] - len(row["domain"])))
-    if row["note"]:
-        text.append(f"  {row['note']}", style="yellow")
     if row["reason"]:
         text.append(f"  {row['reason']}", style="red")
     return text

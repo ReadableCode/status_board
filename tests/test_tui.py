@@ -149,7 +149,7 @@ def test_alert_result_flags_panel_red_but_keeps_rows(monkeypatch):
     from src import status_board
 
     rows = [{"up": False, "badge": "●", "badge_style": "bold red", "status": "DOWN", "status_style": "bold red",
-             "text": "intranet", "endpoint": None, "domain": "x", "url": "https://x/", "note": None,
+             "text": "intranet", "endpoint": None, "domain": "x", "url": "https://x/",
              "reason": "(7) Failed to connect", "group": None, "dim": False}]
 
     def fake_fetch(panel, credentials_root, local_hostname=""):
@@ -191,7 +191,7 @@ def test_site_table_crops_to_the_terminal_width(monkeypatch):
 
     rows = [{"up": True, "badge": "●", "badge_style": "bold green", "status": "200 · 14ms", "status_style": "dim",
              "text": f"site {index}", "endpoint": "10.0.0.5:5001", "domain": f"site{index}.example.test",
-             "url": "https://x/", "note": None, "reason": None, "group": "box-a", "dim": False}
+             "url": "https://x/", "reason": None, "group": "box-a", "dim": False}
             for index in range(6)]
 
     def fake_fetch(panel, credentials_root, local_hostname=""):

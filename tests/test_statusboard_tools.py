@@ -1151,15 +1151,16 @@ def test_curl_argv_resolve_pins_the_host_to_the_address():
     assert "--resolve" not in statusboard_tools.curl_argv(SITES[0], 10)
 
 
-def test_http_check_rows_carry_group_endpoint_and_note():
+def test_http_check_rows_carry_group_endpoint_and_only_a_domain_that_points_here():
     sites = [{"url": "http://app.example.test/", "name": "app", "group": "box-a · 10.0.0.5", "resolve": "10.0.0.5",
               "port": 5001}, {"url": "https://other.example.test/", "resolve": "10.0.0.6"}, {"url": "http://x.test/"}]
     checks = [{"code": 200, "seconds": 0.01, "error": None}] * 3
-    rows, _, _ = statusboard_tools.http_check_rows(sites, checks, ["→ box-b", None, None])
-    assert rows[0]["group"] == "box-a · 10.0.0.5" and rows[0]["note"] == "→ box-b"
+    rows, _, _ = statusboard_tools.http_check_rows(sites, checks, [False, None, True])
+    assert rows[0]["group"] == "box-a · 10.0.0.5" and rows[0]["domain"] is None
     assert rows[0]["endpoint"] == "10.0.0.5:5001" and rows[0]["url"] == "http://app.example.test/"
     assert rows[1]["group"] is None and rows[1]["endpoint"] == "10.0.0.6:443"
-    assert rows[2]["endpoint"] is None and rows[2]["note"] is None
+    assert rows[1]["domain"] == "other.example.test"
+    assert rows[2]["endpoint"] is None and rows[2]["domain"] == "x.test"
 
 
 def test_http_checks_command_one_block_per_site():
@@ -1336,7 +1337,7 @@ def test_fetch_http_checks_missing_curl_is_an_error(tmp_path, monkeypatch):
 def site_row(name, up=True, status="200 · 14ms", **extra):
     row = {"up": up, "badge": "●", "badge_style": "bold green" if up else "bold red", "status": status,
            "status_style": "dim" if up else "bold red", "text": name, "endpoint": None, "domain": f"{name}.test",
-           "url": f"https://{name}.test/", "note": None, "reason": None, "group": None, "dim": False}
+           "url": f"https://{name}.test/", "reason": None, "group": None, "dim": False}
     row.update(extra)
     return row
 
@@ -1408,22 +1409,23 @@ def test_dns_blocks_split_from_site_blocks():
     assert statusboard_tools.parse_dns_blocks(output) == {"app.acme.internal": ["10.0.0.5"], "devapp.acme.internal": []}
 
 
-def test_domain_notes_say_where_a_domain_points_when_not_here():
+def test_domains_here_only_where_dns_points_at_the_box():
     dns = {"app.acme.internal": ["10.0.0.5"], "devapp.acme.internal": []}
-    notes = statusboard_tools.domain_notes(GROUPED_SITES, dns)
-    # app prod sits on box-a where its name points; old app on box-b is flagged
-    assert notes == [None, None, "→ no record", "→ box-a"]
-    assert statusboard_tools.domain_notes(GROUPED_SITES, {"app.acme.internal": ["10.9.9.9"]})[0] == "→ 10.9.9.9"
+    # app prod sits on box-a where its name points; old app on box-b does not
+    assert statusboard_tools.domains_here(GROUPED_SITES, dns) == [True, None, False, False]
+    assert statusboard_tools.domains_here(GROUPED_SITES, {})[0] is None
 
 
-def test_fetch_http_checks_remote_notes_domains_on_other_boxes(tmp_path, monkeypatch):
+def test_fetch_http_checks_remote_drops_domains_pointing_elsewhere(tmp_path, monkeypatch):
     repo = make_credentials_repo(tmp_path, "acme", hosts=ACME_HOSTS)
     panel = {"name": "x", "type": "http_checks", "sites": GROUPED_SITES, "host": "sshvm", "_base_dir": repo}
     output = "".join(f"==SITE== {index}\n==CHECK== 200 0.01\n" for index in range(4))
     output += "==DNS== app.acme.internal\n10.0.0.5\n==DNS== devapp.acme.internal\n10.0.0.6\n"
     monkeypatch.setattr(statusboard_tools.subprocess, "run", lambda argv, **kwargs: make_fake_run(output)())
     result = statusboard_tools.fetch_http_checks(panel, str(tmp_path), local_hostname="OTHERBOX")
-    assert [row["note"] for row in result.body] == [None, None, None, "→ box-a"]
+    assert [row["domain"] for row in result.body] == [
+        "app.acme.internal", None, "devapp.acme.internal", None,
+    ]
 
 
 def test_site_table_puts_status_first_and_groups_under_headers():
@@ -1432,7 +1434,7 @@ def test_site_table_puts_status_first_and_groups_under_headers():
     rows = [
         site_row("app", group="box-a · 10.0.0.5", endpoint="10.0.0.5:5001"),
         site_row("web", up=False, status="DOWN · 404", group="box-a · 10.0.0.5", endpoint="10.0.0.5:80"),
-        site_row("app", group="box-b · 10.0.0.6", endpoint="10.0.0.6:80", note="→ box-a"),
+        site_row("app", group="box-b · 10.0.0.6", endpoint="10.0.0.6:80", domain=None),
         site_row("api", up=False, status="DOWN", group="box-b · 10.0.0.6", endpoint="10.0.0.6:8000",
                  domain=None, reason="(7) Failed to connect"),
     ]
@@ -1442,7 +1444,7 @@ def test_site_table_puts_status_first_and_groups_under_headers():
         "● DOWN · 404  web  10.0.0.5:80    web.test",
         "",
         "box-b · 10.0.0.6",
-        "● 200 · 14ms  app  10.0.0.6:80    app.test  → box-a",
+        "● 200 · 14ms  app  10.0.0.6:80",
         "● DOWN        api  10.0.0.6:8000  (7) Failed to connect",
     ]
 
@@ -1450,6 +1452,6 @@ def test_site_table_puts_status_first_and_groups_under_headers():
 def test_site_table_never_runs_past_the_width():
     from src.status_board import SiteTable
 
-    rows = [site_row(f"site number {index}", endpoint="10.0.0.5:5001", note="→ somewhere else") for index in range(6)]
+    rows = [site_row(f"site number {index}", endpoint="10.0.0.5:5001") for index in range(6)]
     for width in (30, 45, 60, 90):
         assert all(len(line) <= width for line in render_plain(SiteTable(rows), width))
