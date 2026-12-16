@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shlex
+import socket
 import subprocess
 import sys
 import time
@@ -53,6 +54,9 @@ DEFAULT_PROBE_TIMEOUT = 10
 # of the host-stats line is not reusable here).
 SITE_MARKER = "==SITE=="
 HTTP_CHECK_MARKER = "==CHECK=="
+# grouped http_checks panels also look up each site name; one marker line per name
+DNS_MARKER = "==DNS=="
+IPV4 = re.compile(r"\d{1,3}(\.\d{1,3}){3}")
 DEFAULT_GITHUB_API = "https://api.github.com"
 # claude_usage: the stdlib-only script piped to `python3 -` on the panel's host
 CLAUDE_USAGE_PROBE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "claude_usage_probe.py")
@@ -96,8 +100,8 @@ class PanelResult:
 
     kind is "ansi" (body: raw terminal text to render as-is), "links"
     (body: list of {"text", "url", "meta"} rows the TUI turns into clickable
-    lines), "sites" (link rows with a "tail" status column, laid out in as
-    many columns as the panel width fits) or "claude_usage" (body: the
+    lines), "sites" (one row per checked site: status dot, status, name,
+    ip:port and linked domain, see http_check_rows) or "claude_usage" (body: the
     probe's report dict). A failed
     fetch has ok=False and the error text in body. stats is the parsed
     host-stats dict when the panel collects them (None otherwise, or when the
@@ -256,12 +260,13 @@ def _validate_ignore_checks(panel, config_path):
 def _validate_sites(panel, config_path):
     """
     ``sites`` is a non-empty list of ``{url, name?, expect?, insecure?,
-    resolve?, group?, link?}`` mappings: ``expect`` is the status code (or
+    resolve?, group?, port?}`` mappings: ``expect`` is the status code (or
     list of codes) that counts as up (default: any 2xx/3xx), ``insecure``
     skips certificate verification for self-signed internal hosts,
     ``resolve`` pins the url's host name to that IPv4 address (the box the
     check is about, whatever DNS says today), ``group`` puts the row under
-    that header, and ``link`` is what a click opens instead of the url. An optional ``host``/``jump`` pair moves
+    that header, and ``port`` is the port shown beside the address when the
+    app's own port differs from the url's (shown only, never probed). An optional ``host``/``jump`` pair moves
     the probe to that machine (through the usual ssh chain) - a jump without
     a host has nothing to hop to.
     """
@@ -280,10 +285,11 @@ def _validate_sites(panel, config_path):
             if not codes or not all(isinstance(code, int) and not isinstance(code, bool) for code in codes):
                 raise ValueError(f"{prefix}: site expect must be a status code or list of codes: {site['url']}")
         resolve = site.get("resolve")
-        if resolve is not None and not re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", str(resolve)):
+        if resolve is not None and not IPV4.fullmatch(str(resolve)):
             raise ValueError(f"{prefix}: site resolve must be an IPv4 address: {site['url']}")
-        if site.get("link") is not None and not re.match(r"https?://", str(site["link"])):
-            raise ValueError(f"{prefix}: site link must start with http:// or https://: {site['link']}")
+        port = site.get("port")
+        if port is not None and (isinstance(port, bool) or not isinstance(port, int)):
+            raise ValueError(f"{prefix}: site port must be a port number: {site['url']}")
         if site.get("group") is not None and not isinstance(site["group"], str):
             raise ValueError(f"{prefix}: site group must be a string: {site['url']}")
     if panel.get("jump") and not panel.get("host"):
@@ -513,7 +519,89 @@ def http_checks_command(panel):
     for index, site in enumerate(panel["sites"]):
         argv = curl_argv(site, max_time, devnull="/dev/null")
         parts.append(f"echo '{SITE_MARKER} {index}'; {shlex.join(argv)} 2>&1")
+    for name in dns_names(panel["sites"]):
+        parts.append(f"echo '{DNS_MARKER} {name}'; getent ahostsv4 {shlex.quote(name)} | awk '{{print $1}}' | sort -u")
     return "; ".join(parts)
+
+
+def dns_names(sites):
+    """
+    The host names a grouped panel looks up, in config order: every non-IP
+    url host of a site that sits under a group. Ungrouped panels look up
+    nothing, so they probe exactly as before.
+    """
+    names = []
+    for site in sites:
+        host = urlparse(str(site["url"])).hostname or ""
+        if site.get("group") and host and not IPV4.fullmatch(host) and host not in names:
+            names.append(host)
+    return names
+
+
+def parse_dns_blocks(output):
+    """Remote probe output -> {name: [ipv4, ...]} from the ==DNS== blocks (empty list when it does not resolve)."""
+    answers: dict = {}
+    current = None
+    for line in output.splitlines():
+        if line.startswith(DNS_MARKER):
+            current = line[len(DNS_MARKER):].strip()
+            answers[current] = []
+        elif line.startswith(SITE_MARKER):
+            current = None
+        elif current is not None and IPV4.fullmatch(line.strip()):
+            answers[current].append(line.strip())
+    return answers
+
+
+def resolve_locally(names):
+    """{name: [ipv4, ...]} looked up from this machine, for a board probing locally."""
+    answers = {}
+    for name in names:
+        try:
+            answers[name] = sorted(set(socket.gethostbyname_ex(name)[2]))
+        except OSError:
+            answers[name] = []
+    return answers
+
+
+def site_address(site):
+    """The IP a site's check is pinned to: its resolve, else its url host when that is already an IP."""
+    host = urlparse(str(site["url"])).hostname or ""
+    return site.get("resolve") or (host if IPV4.fullmatch(host) else None)
+
+
+def group_addresses(sites):
+    """{group: {ip, ...}}: the addresses each group's sites are pinned to."""
+    addresses: dict = {}
+    for site in sites:
+        if site.get("group") and site_address(site):
+            addresses.setdefault(site["group"], set()).add(site_address(site))
+    return addresses
+
+
+def domain_notes(sites, dns):
+    """
+    Per site, where its domain points when that is NOT the box the row sits
+    under: "→ <box>" (the group's first field), "→ <ip>" for an address no
+    group claims, "→ no record" when it does not resolve, else None. Rows
+    without a group or without a domain get None.
+    """
+    addresses = group_addresses(sites)
+    notes = []
+    for site in sites:
+        host = urlparse(str(site["url"])).hostname or ""
+        if not site.get("group") or host not in dns:
+            notes.append(None)
+            continue
+        ips = set(dns[host])
+        if not ips:
+            notes.append("→ no record")
+        elif ips & addresses.get(site["group"], set()):
+            notes.append(None)
+        else:
+            owners = [group.split(" · ")[0] for group, here in addresses.items() if ips & here]
+            notes.append("→ " + (", ".join(owners) if owners else ", ".join(sorted(ips))))
+    return notes
 
 
 def split_site_blocks(output):
@@ -521,7 +609,9 @@ def split_site_blocks(output):
     blocks: dict = {}
     current = None
     for line in output.splitlines():
-        if line.startswith(SITE_MARKER):
+        if line.startswith(DNS_MARKER):
+            current = None
+        elif line.startswith(SITE_MARKER):
             try:
                 current = int(line.split()[1])
             except (IndexError, ValueError):
@@ -574,34 +664,53 @@ def site_label(site):
     return re.sub(r"^https?://", "", url).split("/", 1)[0] or url
 
 
-def http_check_rows(sites, checks):
+def site_endpoint(site):
+    """``ip:port`` for a site pinned to an address (its ``port`` when set, else the url's), else None."""
+    address = site_address(site)
+    if not address:
+        return None
+    parsed = urlparse(str(site["url"]))
+    port = site.get("port") or parsed.port or (443 if parsed.scheme == "https" else 80)
+    return f"{address}:{port}"
+
+
+def http_check_rows(sites, checks, notes=None):
     """
-    Turn per-site probe results into link rows (click opens the site) and a
-    summary. Returns (rows, summary, down_count). The ``tail`` is the bare
-    status; the renderer pads it into alignment per grid column.
+    Turn per-site probe results into rows and a summary. Returns (rows,
+    summary, down_count). Each row leads with a status dot like the cron
+    board, then the bare status, the name, the ``ip:port`` it was checked at
+    (plain text) and its domain (the link, opening the site's url), with
+    ``note`` saying where that domain points when it is another box. A down
+    row carries curl's reason, if any, in ``reason``.
     """
+    notes = notes or [None] * len(sites)
     rows, down = [], 0
-    for site, check in zip(sites, checks):
-        if site_is_up(site, check):
-            badge, badge_style, tail_style = "✓", "bold green", "dim"
+    for site, check, note in zip(sites, checks, notes):
+        up = site_is_up(site, check)
+        if up:
             status = f"{check['code']} · {check['seconds'] * 1000:.0f}ms"
         else:
             down += 1
-            badge, badge_style, tail_style = "✗", "bold red", "red"
-            reason = check["error"] or f"unexpected status {check['code']}"
-            status = f"DOWN · {check['code']} · {reason}" if check["code"] else f"DOWN · {reason}"
+            status = f"DOWN · {check['code']}" if check["code"] else "DOWN"
+        host = urlparse(str(site["url"])).hostname or ""
+        has_domain = bool(host) and not IPV4.fullmatch(host)
         rows.append({
-            "badge": badge,
-            "badge_style": badge_style,
+            "up": up,
+            "badge": "●",
+            "badge_style": "bold green" if up else "bold red",
+            "status": status,
+            "status_style": "dim" if up else "bold red",
             "text": site_label(site),
-            "url": str(site.get("link") or site["url"]),
+            "endpoint": site_endpoint(site),
+            "domain": host if has_domain else None,
+            "url": str(site["url"]),
+            "note": note,
+            "reason": None if up else check["error"],
             "group": site.get("group"),
-            "tail": status,
-            "tail_style": tail_style,
             "dim": False,
         })
-    up = len(sites) - down
-    summary = f"all {up} up" if not down else f"{up} up · {down} DOWN"
+    up_count = len(sites) - down
+    summary = f"all {up_count} up" if not down else f"{up_count} up · {down} DOWN"
     return rows, summary, down
 
 
@@ -642,6 +751,7 @@ def fetch_http_checks(panel, credentials_root, local_hostname=""):
             outputs = _run_local_http_checks(sites, max_time)
         except FileNotFoundError:
             return PanelResult.error("curl not found on PATH")
+        dns = resolve_locally(dns_names(sites))
     else:
         timeout = panel.get("timeout", DEFAULT_SSH_TIMEOUT)
         try:
@@ -659,8 +769,9 @@ def fetch_http_checks(panel, credentials_root, local_hostname=""):
         if not completed.stdout.strip():
             return PanelResult.error(completed.stderr.strip() or f"ssh exited {completed.returncode}")
         outputs = split_site_blocks(completed.stdout)
+        dns = parse_dns_blocks(completed.stdout)
     checks = [parse_http_check(outputs.get(index, "")) for index in range(len(sites))]
-    rows, summary, down = http_check_rows(sites, checks)
+    rows, summary, down = http_check_rows(sites, checks, domain_notes(sites, dns))
     if panel.get("host"):
         summary += f" · from {panel['host']}"
     return PanelResult(True, "sites", rows, summary, alert=down > 0)

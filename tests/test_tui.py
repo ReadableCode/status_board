@@ -148,8 +148,9 @@ def test_refresh_pane_without_focus_or_hover_is_a_noop(monkeypatch):
 def test_alert_result_flags_panel_red_but_keeps_rows(monkeypatch):
     from src import status_board
 
-    rows = [{"badge": "✗", "badge_style": "bold red", "text": "intranet", "url": "https://x/",
-             "tail": "DOWN · (7) Failed to connect", "tail_style": "red"}]
+    rows = [{"up": False, "badge": "●", "badge_style": "bold red", "status": "DOWN", "status_style": "bold red",
+             "text": "intranet", "endpoint": None, "domain": "x", "url": "https://x/", "note": None,
+             "reason": "(7) Failed to connect", "group": None, "dim": False}]
 
     def fake_fetch(panel, credentials_root, local_hostname=""):
         return PanelResult(True, "sites", rows, "0 up · 1 DOWN", alert=True)
@@ -177,7 +178,7 @@ def test_alert_result_flags_panel_red_but_keeps_rows(monkeypatch):
 
 
 # %%
-# Site grid #
+# Site table #
 
 
 def panel_text(widget):
@@ -185,11 +186,13 @@ def panel_text(widget):
     return "\n".join(widget.render_line(y).text.rstrip() for y in range(widget.size.height))
 
 
-def test_site_grid_reflows_when_the_terminal_resizes(monkeypatch):
+def test_site_table_crops_to_the_terminal_width(monkeypatch):
     from src import status_board
 
-    rows = [{"badge": "✓", "badge_style": "bold green", "text": f"site {index}", "url": "https://x/",
-             "tail": "200 · 14ms", "tail_style": "dim"} for index in range(6)]
+    rows = [{"up": True, "badge": "●", "badge_style": "bold green", "status": "200 · 14ms", "status_style": "dim",
+             "text": f"site {index}", "endpoint": "10.0.0.5:5001", "domain": f"site{index}.example.test",
+             "url": "https://x/", "note": None, "reason": None, "group": "box-a", "dim": False}
+            for index in range(6)]
 
     def fake_fetch(panel, credentials_root, local_hostname=""):
         return PanelResult(True, "sites", rows, "all 6 up")
@@ -205,14 +208,11 @@ def test_site_grid_reflows_when_the_terminal_resizes(monkeypatch):
             await pilot.pause()
             output = app.query("Panel").first().query_one(".panel-output")
             wide = panel_text(output)
-            await pilot.resize_terminal(50, 40)
+            await pilot.resize_terminal(40, 40)
             await pilot.pause()
             return wide, panel_text(output), output.size.width
 
     wide, narrow, narrow_width = asyncio.run(scenario())
-    assert len(wide.splitlines()) == 1        # all six side by side
-    assert len(narrow.splitlines()) == 6      # one per line once squeezed
+    assert len(wide.splitlines()) == 7        # the header and one line per site
+    assert len(narrow.splitlines()) == 7      # cropped, never wrapped
     assert all(len(line) <= narrow_width for line in narrow.splitlines())
-
-
-# %%

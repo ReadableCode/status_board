@@ -2,7 +2,6 @@
 # Imports #
 
 import argparse
-import math
 import platform
 import re
 import shlex
@@ -280,43 +279,46 @@ def link_style(row, browser=None, tui=False):
     return Style(bold=not dim, dim=dim, link=row["url"])
 
 
-def site_cell(row, label_width, browser=None, tui=False):
-    """One http_checks row: badge, linked name, then the status padded out to a shared column."""
-    text = Text()
+def site_widths(rows):
+    """Column widths shared by every site line of a panel, so the columns line up across the box groups."""
+    return {
+        key: max((len(row.get(key) or "") for row in rows), default=0)
+        for key in ("status", "text", "endpoint", "domain")
+    }
+
+
+def site_line(row, widths, browser=None, tui=False):
+    """
+    One http_checks row, status first like the cron board: the dot, the bare
+    status, the name, the ``ip:port`` it was checked at (plain text), then
+    its domain as the link, with where that domain points when it is another
+    box, and curl's reason on a down row.
+    """
+    text = Text(no_wrap=True, overflow="crop")
     text.append(f"{row['badge']} ", style=row["badge_style"])
-    text.append(row["text"], style=link_style(row, browser, tui))
-    # pad outside the link so the underline stops at the name
-    text.append(" " * (label_width - len(row["text"])) + f"  {row['tail']}", style=row.get("tail_style", "dim"))
+    text.append(row["status"].ljust(widths["status"]), style=row["status_style"])
+    text.append("  " + row["text"].ljust(widths["text"]), style="bold")
+    if widths["endpoint"]:
+        text.append("  " + (row["endpoint"] or "").ljust(widths["endpoint"]), style="dim")
+    if row["domain"]:
+        text.append("  ")
+        # pad outside the link so the underline stops at the domain
+        text.append(row["domain"], style=link_style(dict(row, dim=bool(row["note"])), browser, tui))
+        text.append(" " * (widths["domain"] - len(row["domain"])))
+    if row["note"]:
+        text.append(f"  {row['note']}", style="yellow")
+    if row["reason"]:
+        text.append(f"  {row['reason']}", style="red")
     return text
 
 
-def site_grid_columns(up_rows, width, gap):
+class SiteTable:
     """
-    Lay the up sites out column-major (reading down, like ls) in as many
-    columns as fit width, each column only as wide as its own longest cell.
-    Returns the columns as lists of rows - one column when even two would
-    not fit, so a narrow terminal degrades to the plain list.
+    An http_checks panel body: one line per site in config order, columns
+    aligned across the whole panel, and rows carrying a group indented under
+    that header (groups in the order they first appear). A line wider than
+    the panel is cropped rather than wrapped.
     """
-    for count in range(len(up_rows), 1, -1):
-        per_column = math.ceil(len(up_rows) / count)
-        columns = [up_rows[index:index + per_column] for index in range(0, len(up_rows), per_column)]
-        widths = [max(len(row["text"]) for row in column) + max(len(row["tail"]) for row in column) + 4
-                  for column in columns]
-        if sum(widths) + gap * (len(columns) - 1) <= width:
-            return columns
-    return [up_rows] if up_rows else []
-
-
-class SiteGrid:
-    """
-    An http_checks panel body that adapts to the width it is drawn at: down
-    sites first, one per line at full width so a long curl error never
-    squeezes the grid, then the up sites in as many columns as fit. Rich
-    hands __rich_console__ the live width, so the TUI re-flows on resize and
-    --once fits the terminal it prints to.
-    """
-
-    GAP = 4
 
     def __init__(self, rows, browser=None, tui=False):
         self.rows = rows
@@ -324,49 +326,21 @@ class SiteGrid:
         self.tui = tui
 
     def __rich_console__(self, console, options):
-        # rows carrying a group render under that header, groups in the
-        # order they first appear; each group lays out on its own
+        widths = site_widths(self.rows)
         groups = list(dict.fromkeys(row.get("group") for row in self.rows))
         for index, group in enumerate(groups):
-            rows = [row for row in self.rows if row.get("group") == group]
             if group:
                 if index:
                     yield Text("")
                 yield Text(group, style="bold")
-            yield from self._grid(rows, options)
-
-    def _grid(self, rows, options):
-        down = [row for row in rows if row["badge"] != "✓"]
-        up = [row for row in rows if row["badge"] == "✓"]
-        if down:
-            label_width = max(len(row["text"]) for row in down)
-            for row in down:
-                yield site_cell(row, label_width, self.browser, self.tui)
-        columns = site_grid_columns(up, options.max_width, self.GAP)
-        cells = []
-        for column in columns:
-            label_width = max(len(row["text"]) for row in column)
-            texts = [site_cell(row, label_width, self.browser, self.tui) for row in column]
-            cells.append((texts, max(text.cell_len for text in texts)))
-        for line_index in range(len(columns[0]) if columns else 0):
-            line = Text(no_wrap=len(columns) > 1, overflow="crop")
-            for column_index, (texts, column_width) in enumerate(cells):
-                if line_index >= len(texts):
-                    break
-                if column_index:
-                    line.append(" " * self.GAP)
-                line.append_text(texts[line_index])
-                if column_index < len(cells) - 1:
-                    line.append(" " * (column_width - texts[line_index].cell_len))
-            yield line
+            for row in self.rows:
+                if row.get("group") == group:
+                    yield site_line(row, widths, self.browser, self.tui)
 
     def __rich_measure__(self, console, options):
-        narrowest = max(
-            [site_cell(row, len(row["text"])).cell_len for row in self.rows]
-            + [len(row["group"]) for row in self.rows if row.get("group")],
-            default=1,
-        )
-        return Measurement(min(narrowest, options.max_width), options.max_width)
+        widths = site_widths(self.rows)
+        widest = max([site_line(row, widths).cell_len for row in self.rows], default=1)
+        return Measurement(min(widest, options.max_width), options.max_width)
 
 
 def result_renderable(result, browser=None, tui=False, log_link=None, panel_name=None):
@@ -377,14 +351,14 @@ def result_renderable(result, browser=None, tui=False, log_link=None, panel_name
     on its own indented line below, after its check columns when it has
     them. Rows carrying a group/subgroup are indented under those headers,
     emitted whenever they change (rows arrive already ordered by group).
-    http_checks rows render as a SiteGrid.
+    http_checks rows render as a SiteTable.
     """
     if not result.ok:
         return Text(result.body, style="red")
     if result.kind == "claude_usage":
         return claude_usage_renderable(result.body)
     if result.kind == "sites":
-        return SiteGrid(result.body, browser, tui)
+        return SiteTable(result.body, browser, tui)
     if result.kind == "ansi":
         if not result.body:
             return Text("(no output)", style="dim")
