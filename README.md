@@ -1,12 +1,14 @@
 # status_board
 
 A terminal dashboard for the workday. One long-lived
-[Textual](https://textual.textualize.io/) TUI shows, in a single pane:
+[Textual](https://textual.textualize.io/) TUI shows, one section per work
+context:
 
-- remote job and cron boards, fetched over SSH (through jump hosts where
-  needed), with htop-style disk, cpu and memory meters for each host;
+- each machine with its cpu, memory and disk meters, and under it only what
+  runs there: cron jobs, sites, deployed repos, fetched over SSH (through
+  jump hosts where needed);
 - whether each of your sites is up, probed from wherever they are reachable;
-- how much Claude allowance each machine's login has left;
+- how much Claude allowance each login has left;
 - PRs waiting on you or on others, across several GitHub accounts and
   Bitbucket, with lint, tests and sonar check columns on every row.
 
@@ -33,43 +35,60 @@ uv run python src/status_board.py --config path/to/statusboard.yaml  # load only
 
 The TUI uses the readablecode "terminal navy" theme (shared with herdstone
 via `readable-utils`). `--once` fetches every panel concurrently and prints
-in config order.
+the same board.
 
 ## How it works
 
 - Panels are declared in YAML configs (see
   [Where panels come from](#where-panels-come-from)). Each panel has a type,
   and each type has one fetcher.
-- In the TUI every panel polls on its own `interval`, in a worker thread. A
-  bar along the bottom of the panel fills toward the next poll and pulses
-  while a fetch is in flight.
+- A config is a **context**: one full-width section in its own `color`, never
+  sharing a row with another. Its band names it, counts what is wrong
+  (`2 jobs failed`, `1 site down`, `disk 87%`) or says `all ok`, and shows
+  when its oldest panel was last refreshed.
+- Under the band sit **bars**: pull requests, Claude, one per machine, then
+  any sites that belong to no machine. Panels about the same machine share its
+  bar, so a cron panel and a sites panel are one block. What is indented under
+  a machine runs on that machine.
+- A bar's dot is its worst problem: red for a failed job, a site down, a disk
+  at 93% or a fetch that brought nothing back, amber for a disk at 85% or a
+  deploy that is off, green otherwise. Resting the mouse on a bar lists the
+  panels behind it, what each returned and when.
+- Every panel polls on its own `interval`, in a worker thread. One that fails
+  is tried again after a minute.
+- A panel that brought nothing back says what is missing and why, in the place
+  its rows would be: `crons  not loaded: ssh to vm-01 through LAPTOP-1 failed:
+  ...` is the cron panel, not the sites on that machine.
 - Remote work (`ssh_command`, remote `http_checks`, remote `claude_usage`)
   runs over plain `ssh`, with the jump chain built from the host inventories.
   When the board runs on the target or jump machine itself, the hop or the
   ssh call is skipped.
-- A panel whose fetch fails, or that finds a site down, a Claude limit at
-  100%, or an output line matching its `alert_pattern`, gets a red border. Its subtitle carries a one-line summary and the
-  time of the last fetch.
-- A two-line key at the bottom of the board explains the PR badges and check
-  marks.
+- The layout follows the terminal's width: cron jobs fill as many columns as
+  fit, sites two or one, and below 150 columns a bar's meters move under its
+  name.
 
 ## Keys
 
 | Key | Action |
 |-----|--------|
 | `q` | quit |
-| `r` | refresh **all** panels now |
-| `u` | refresh **one** panel now: the panel under the mouse, else the focused one |
-| `tab` / `shift+tab` | move focus between panels (clicking a panel also focuses it) |
+| `r` | refresh **everything** now |
+| `u` | refresh **one** bar now: the bar under the mouse, else the focused one. The bar it would refresh is lit, and named beside the key |
+| `tab` / `shift+tab` | move focus between bars (clicking a bar also focuses it) |
+| `?` | what the marks and colors mean, and these keys |
 | `esc` / `q` (in a log-follow pane) | back to the board |
 
-PR titles and site names are clickable. Inside the TUI the click is handled
-by the app itself (Textual owns the mouse, so terminal-native hyperlinks
-don't fire) and opens the panel's `browser:` if set. For example,
-`browser: edge` sends a work account's PRs to Edge while everything else
-uses the OS default. Recognized names: `edge`, `chrome`, `firefox`, `safari`;
+The keys are on the bottom line of the board and can be clicked too.
+
+PR titles, site addresses and job names are clickable. A site has two links,
+its `ip:port` and its domain; an address in plain grey is shown only. A job
+name follows its log. Inside the TUI the click is handled by the app itself
+(Textual owns the mouse, so terminal-native hyperlinks don't fire) and opens
+the panel's `browser:` if set. For example, `browser: edge` sends a work
+account's PRs to Edge while everything else uses the OS default. Recognized
+names: `edge`, `chrome`, `firefox`, `safari`;
 anything else is passed through as the app/binary name. In `--once` output
-the titles are plain OSC 8 hyperlinks handled by the terminal (iTerm2,
+the links are plain OSC 8 hyperlinks handled by the terminal (iTerm2,
 WezTerm, Kitty, recent Windows Terminal), which always use the OS default
 browser.
 
@@ -105,10 +124,32 @@ A machine only shows the panels of the credentials repos it has cloned:
 clone a context's credentials repo and its panels appear. Panel names must
 be unique across all loaded configs.
 
-Panels are **grouped visually by the repo they came from**: each config's
-panels sit together inside a double-bordered box titled with the context
-(`acme`, `personal`, ...), so one glance separates one context's world from
-another's. In `--once` output the groups become heavy section rules.
+A config is a mapping:
+
+```yaml
+color: "#6ea8fe"            # this context's color on the board (quoted)
+
+machines:                   # optional: what a machine's bar says after its name
+  vm-01:
+    about: Linux jobs
+  acme-web:
+    about: 10.0.0.30 · shared web server
+    note: every site is on port 80, so open them by name
+
+panels:                     # keep this last, the wizard appends to it
+- name: acme_vm_cron_jobs
+  ...
+```
+
+Panels are **grouped by the repo they came from**: each config's panels make
+one section titled with the context (`acme`, `personal`, ...), so one glance
+separates one context's world from another's.
+
+An `ssh_command` panel goes on the bar of the machine it runs on, and a site
+on the machine named by its `machine` key (or its panel's). Names resolve
+through the host inventory, so an alias and the inventory name are the same
+machine. A `machine` the inventory does not know, such as a cluster, gets a bar
+of its own.
 
 Copy-paste-ready starting points for all three files live in
 [`examples/`](examples/):
@@ -131,8 +172,9 @@ exist yet, or this repo's tracked `statusboard.yaml`, flagged as public),
 pick the panel type, and answer its fields. Host and jump tokens are checked
 against the inventories as you type, `log_link` patterns are compile-checked,
 and the final YAML is previewed before anything is written. The wizard
-**appends** to existing configs, so hand-written formatting and comments are
-preserved. The board picks the new panel up on next launch.
+**appends** to the `panels` list of existing configs, so hand-written
+formatting and comments are preserved; a file that does not end with that list
+is left alone. The board picks the new panel up on next launch.
 
 ## Panel types
 
@@ -141,10 +183,10 @@ refreshes) and `note`.
 
 | Type | Shows |
 |------|-------|
-| [`ssh_command`](#ssh_command-run-a-command-on-a-remote-machine-and-show-its-output) | a remote command's output, optional host meters and clickable log rows |
-| [`http_checks`](#http_checks-is-each-site-up) | up/down per site, probed locally or from a remote host |
+| [`ssh_command`](#ssh_command-run-a-command-on-a-remote-machine-and-show-its-output) | a machine's cron jobs, deployed repos or plain command output, its meters, clickable logs |
+| [`http_checks`](#http_checks-is-each-site-up) | up/down per site under the machine that runs it, probed locally or from a remote host |
 | [`claude_usage`](#claude_usage-claude-allowance-left-for-whatever-the-host-is-set-up-to-use) | Claude plan limits left, or Bedrock token totals |
-| [`github_prs`](#github_prs-prs-awaiting-your-review-one-panel-per-account) | open PRs for one GitHub account, grouped, with check columns |
+| [`github_prs`](#github_prs-prs-awaiting-your-review-one-panel-per-account) | open PRs for one GitHub account, a line each, with check columns |
 | [`bitbucket_prs`](#bitbucket_prs-open-prs-listing-you-as-reviewer) | the same for Bitbucket repos |
 
 ### `ssh_command`: run a command on a remote machine and show its output
@@ -155,6 +197,8 @@ refreshes) and `note`.
   host: sshacmevm          # inventory name or alias
   jump: sshacme            # optional jump hop (inventory name or alias)
   command: "bash ~/scripts/job_status.sh"
+  view: jobs
+  alert_pattern: '^● FAIL'
   interval: 300
   timeout: 90
 ```
@@ -176,27 +220,58 @@ Requirements: non-interactive key auth to every hop (connections use
 `BatchMode=yes`, so a password prompt means instant failure), and
 `AllowTcpForwarding` enabled on the jump host's sshd (the default; needed
 because `-J` tunnels through it; this works on Windows OpenSSH Server too).
-ANSI colors in the command's output are rendered as-is.
 
-#### `host_stats`: htop-style disk / cpu / memory meters for the host
+#### `view`: how the output is read
 
-Add `host_stats: true` to any `ssh_command` panel to get htop-style
-gradient meters for the host, one line per physical drive and then cpu and
-memory:
+`view: text`, the default, shows the output line by line in its own colors.
+
+`view: jobs` reads a cron board. The output has a title line, any notes, a
+header, one aligned row per job and a closing tally:
 
 ```
-disk /                ▕██████████████████░░░░▏  80% 48G of 60G
-disk /mnt/Ext_Eight_TB ▕█████████████████████░▏  96% 7111G of 7450G
-cpu ▕█░░░░…▏   4% load 0.19 0.15 0.22 · 4 cores    mem ▕███░░░…▏  13% 2.0G of 15.6G
+cron job status  (2026-07-22 08:27:51)
+STATUS  JOB            LAST        RUNS             INFO
+● FAIL  mail_report    6d21h ago   ■■■■■■■■■■       Traceback (most recent call last)
+● ok    git_pull       2m36s ago   ■■■■■■■■■■■■■■■  Done.
+1 ok - 1 failed
 ```
 
-Each bar fills with a smooth green-yellow-red ramp (the same scale htop
-paints its meters with), and the readout is colored by how full the resource
-is. The remote host emits one machine-readable line; **all rendering happens
-locally**, so the meters look identical everywhere they appear: pinned under
-a command panel's output (below the scroll region, so a tall cron board
-never pushes them out of view), as the entire body of a stats-only panel,
-and in `--once` output.
+The header needs those five columns in that order, two or more spaces apart
+(the last three may be named otherwise). Rows matching `alert_pattern`, which
+this view requires, have failed: they come first, each on its own line with
+its age, history and info. The rest keep the color of their own dot and fold
+into a grid of name and age, except on a board of 8 jobs or fewer, where every
+job keeps its line. Notes are shown above the jobs.
+
+`view: deploys` reads a report of what a machine has deployed, one
+`label  value` line per check:
+
+```
+crontab            ok, matches cron.web-01.sh
+repo app           main at 5d6e7f8, wants main
+database app       db.acme.internal Orders
+containers app     1 running
+```
+
+It folds into one line: each repo's commit and database, then how many
+containers run and how many checks said `ok`. Any line that says something
+else (a repo off its branch, `0 running`, `MISSING`, a line the board does not
+know) is shown in full in amber and counted on the band. `host`, `timezone`,
+`docker` and `root filesystem` lines only describe the machine and are left
+out unless they say something is missing.
+
+#### `host_stats`: disk / cpu / memory meters for the machine
+
+Add `host_stats: true` to any `ssh_command` panel to get the machine's meters
+on its bar, cpu and memory first and then one disk meter per physical drive
+with the space left:
+
+```
+● vm-01  Linux jobs     cpu █░░░░░   4%  mem █░░░░░  13%   disk ██████░░  80%   12G left   disk ███████░  93%  930G left storage
+```
+
+Meters are green, amber from 85% and red from 93%; only a full 100% draws a
+full bar. An amber or red disk also gets a chip on the context's band.
 
 Everything comes from numbers the kernel already maintains; nothing is
 installed or tracked on the host. Disks are **physical drives, not mounts**:
@@ -206,11 +281,11 @@ drive, so a boot ssd plus an 8T data drive is two meters, while the dozen
 partitions and system volumes an OS mounts off one drive fold into that
 drive's single figure. Loop devices, zram and mounted disk images are not
 drives and never appear; macOS's `/System/Volumes/*` and Recovery volumes
-belong to the OS and are skipped. Each drive is labeled with the shortest
-mount point it carries (`/` for the boot drive) and the boot drive leads.
+belong to the OS and are skipped. The boot drive leads, and every other drive
+is labeled with the last part of its shortest mount point.
 CPU is `/proc/loadavg` (the same 1/5/15-minute averages `top`'s header
 shows, so a panel on a 5-minute `interval` reads the 5-minute column as its
-per-refresh average; the cpu bar is the 5-minute load over the core
+per-refresh average; the cpu meter is the 5-minute load over the core
 count), memory is `free -m`, with `sysctl` and `vm_stat` standing in on
 macOS. Neither kernel keeps a memory average, so the `mem` figure is a
 point-in-time reading at fetch. Linux and macOS hosts.
@@ -237,41 +312,47 @@ board) can make each row clickable:
     command: "tail -n 200 -F ~/logs/{job}.log"
 ```
 
-`pattern` is matched against every line of the panel's output
-(multiline); the **first capture group** in each match is underlined and
-made clickable in the TUI. Clicking pushes a full-screen follow pane that
-runs `command` (with `{job}` replaced by the captured, shell-quoted token)
-over the **same host/jump chain the panel already uses**, streaming output
-live; `tail -F` keeps following across log rotation. Press `esc` or `q`
+`pattern` is matched against every line of the panel's output; the **first
+capture group** is the job token. On a `view: jobs` board the job's name
+becomes clickable, in plain text output the token itself does. Clicking
+pushes a full-screen follow pane that runs `command` (with `{job}` replaced by
+the captured, shell-quoted token) over the **same host/jump chain the panel
+already uses**, streaming output live; `tail -F` keeps following across log rotation. Press `esc` or `q`
 to return to the board (the remote tail is killed on exit). `--once` output
 is unaffected: a terminal can't host the follow pane, so the rows stay
 plain text there.
 
-#### `alert_pattern`: red border when a row says something is wrong
+#### `alert_pattern`: which lines mean something is wrong
 
 ```yaml
   alert_pattern: '^● FAIL'
 ```
 
-A regex matched against each line of the output, with its colors
-stripped. When any line matches, the panel gets the same red border a down
-site or a used-up Claude limit gives it, its rows still render, and the
-subtitle counts the matching lines (`exit 0 · 2 alerts`). Without it, an
-`ssh_command` panel is only red when the ssh call itself fails.
+A regex matched against each line of the output, with its colors stripped. On
+a `view: jobs` board a matching row is a failed job. In plain text output a
+matching line turns red and puts an alert on the band. Without it, plain
+output only counts as a problem when the ssh call itself fails.
 
 ### `http_checks`: is each site up?
 
 ```yaml
 - name: acme_sites
   type: http_checks
+  machine: sshacmevm            # the bar these go under (a site can name its own)
   sites:
     - name: intranet
       url: https://intranet.acme.internal/
       insecure: true            # self-signed cert
-    - url: http://api.acme.internal:8000/api/health
+      port: 5001                # the app's own port, for the ip:port link
+    - url: http://10.0.0.20:8000/api/health
     - name: sso portal
       url: https://portal.acme.internal/
       expect: [200, 302, 401]   # codes that count as up
+    - name: wiki
+      url: http://wiki.acme.internal/
+      machine: acme-web
+      resolve: 10.0.0.30        # check it on this box, whatever DNS says
+      ip_link: false            # its ip:port alone does not open it
   host: sshacmevm               # optional: probe from this host
   jump: sshacme                 #   through this hop
   interval: 120
@@ -284,19 +365,30 @@ with any 2xx/3xx, or with one of its `expect` codes when that is set (e.g.
 `expect: 401` for an API that demands auth on its root). Rows render as
 
 ```
-✗ api health  DOWN · (7) Failed to connect to api.acme.internal port 8000 ...
-✓ intranet     200 · 14ms     ✓ wiki     200 · 31ms
-✓ sso portal   302 · 88ms     ✓ grafana  302 · 40ms
+sites   ● api health DOWN  10.0.0.20:8000  (7) Failed to connect to 10.0.0.20 port 8000
+        ● intranet   14ms  10.0.0.20:5001  intranet.acme.internal    ● sso portal 88ms  portal.acme.internal
 ```
 
-down sites first, one per line at full width so a long curl error reads in
-full, then the up sites in as many columns as the panel's width fits
-(filled downward, like `ls`). The layout is worked out at draw time, so the
-TUI re-flows when the terminal is resized and a narrow terminal falls back
-to one site per line. Each site is clickable (opens it in the panel's
-`browser:` if set), the panel subtitle reads `all 3 up` or `2 up · 1 DOWN`,
-and any down site flags the panel red the way a fetch error would, while
-still showing every row, so the one that broke is obvious.
+down sites first, those with a curl error on their own line so it reads in
+full, then the rest in two columns where the width fits them. A down site
+turns its machine's dot red and is counted on the band.
+
+Each address is its own link, opened in the panel's `browser:` if set:
+
+- **`ip:port`** opens the site straight from the machine. The address is the
+  site's `resolve`, its url's own IP, or, for a site with a `port`, its
+  machine's address from the host inventory. `port` is the app's own port when
+  a proxy sits in front of it; it is linked as plain http and never probed.
+  Set `ip_link: false` for a site that only answers to its name (several
+  sites on one port, or a shared proxy): the address still shows, as plain
+  text.
+- **the domain** opens the site's `url`. For a site pinned with `resolve` it
+  shows only while DNS sends that name to the same machine, looked up from the
+  probing host on every refresh, so the same site on an old and a new box
+  carries its domain on the one that is live.
+
+`resolve` pins the check to one box (`curl --resolve`), which keeps a row
+about that box when DNS moves.
 
 **Where the probe runs is the point.** With no `host`, the sites are probed
 from the machine running the board, which is right for public sites.
@@ -328,16 +420,14 @@ a claude.ai login and AWS Bedrock shows up on the next poll with nothing to
 change here:
 
 ```
-claude.ai max 20x · on demo-laptop
-session      ▕░░░░░░░░░░░░░░░░░░░░░░▏   2% used · 98% left · resets 12:00 (in 4h 02m)
-weekly       ▕██████████░░░░░░░░░░░░▏  45% used · 55% left · resets Sat 04:00 (in 20h 02m)
-weekly Fable ▕█████████████████░░░░░▏  77% used · 23% left · resets Sat 04:00 (in 20h 02m)
+● claude  max 20x     session █░░░░░░░░░   2% resets 12:00   weekly ████░░░░░░  45% resets Sat 04:00   weekly Fable ████████░░  77% resets Sat 04:00
 ```
 
 - **claude.ai subscription** (Pro, Max, Team, Enterprise): one meter per
   plan limit (the 5-hour session, the weekly allowance, and each
-  model-scoped weekly), with what is left and when it resets, plus usage
-  credits when they are switched on. The numbers come from the
+  model-scoped weekly), with how much is used and when it resets (said once
+  when they all reset together), plus usage credits when they are switched
+  on. The numbers come from the
   account-metadata endpoint behind Claude Code's `/usage` screen, read with
   the host's stored login (`~/.claude/.credentials.json`, or the login
   keychain on macOS). No tokens are spent.
@@ -350,9 +440,14 @@ The probe is read-only. It never refreshes the login, because refresh tokens
 rotate and a second refresher racing `claude` could strand the stored pair,
 and it never touches the settings. A login whose access token has lapsed
 reads as an error until `claude` next runs on that host (or something there
-that already refreshes it, like a cron poller). The panel subtitle shows the
-plan and its most-used limit, and the panel turns red when a limit is at
-100%.
+that already refreshes it, like a cron poller). A limit at 100% puts a red
+chip on the band.
+
+Claude limits how often one login's usage may be read and answers HTTP 429
+past that. Every open board and anything else reading the same login counts,
+so give the panel a longer `interval` when several do. The board keeps the
+numbers it has through a refusal, marked `as of 09:20`; one that has none yet
+says so until a read gets through.
 
 The probe is a stdlib-only script (`src/utils/claude_usage_probe.py`) piped
 to `python3 -` over the same ssh chain an `ssh_command` panel uses, so the
@@ -391,30 +486,21 @@ badge the rows:
 
 PRs you approved with nothing further pending are dropped.
 
-Rows are grouped so the panel reads top-down as "what is on me":
+All of a context's PR panels share one bar, which counts them, and every PR
+has its own line below it, what waits on you first:
 
 ```
-others' PRs
-  ready for review
-    ● acme/app#412  weekly overview export
-        lint ✓  tests ✓  sonar ✗   by alice · updated 2h ago · red: SonarQube Code Analysis
-  not ready
-    ✋ acme/app#401  debit memo reconciliation dag
-        lint ✗  tests ✓  sonar –   by alice · updated 1d ago · you requested changes · red: ruff
-my PRs
-  open
-    ⬆ acme/app#420  move the credentials loader into the harness
-        lint ✓  tests ✓  sonar ✓   by you · updated 2h ago · your PR · ⧗ awaiting review
-  drafts
-    ◌ acme/app#91  retry on 429 from the billing api
-        lint ✓  tests ✗  sonar –   by you · updated 5h ago · your draft · red: pytest
+● pull requests  1 waiting on you     1 waiting on others · 1 of yours open · 1 draft of yours
+  ●  acme/app#412  weekly overview export      lint ✓  tests ✓  sonar ✓   alice · 2h
+  ✋  acme/app#401  reconciliation job           lint ✗  tests ✓  sonar –   alice · 1d · you requested changes · red: ruff
+  ⬆  acme/app#420  move the loader             lint ✓  tests ✓  sonar ✓   you · 2h · your PR · ⧗ awaiting review
+  ◌  acme/app#91   retry on 429                lint ✓  tests ✗  sonar –   you · 5h · your draft · red: pytest
 ```
 
-**others' PRs / ready for review** is exactly the set a review workflow
-would review: not a draft, no failed check. **not ready** holds the rest and
-says why: a failed check, your own changes-requested review the author has
-not answered, or someone else's draft. **my PRs** splits on the draft flag
-only. Empty groups are left out.
+**Waiting on you** is exactly the set a review workflow would review: not a
+draft, no failed check. **Waiting on others** holds the rest and says why: a
+failed check, your own changes-requested review the author has not answered,
+or someone else's draft. Your own PRs split on the draft flag only.
 
 Every PR's head commit is checked (check runs plus legacy commit statuses on
 GitHub, commit statuses on Bitbucket) and folded into three fixed columns so
@@ -510,9 +596,12 @@ uv run mypy .
 
 Layout:
 
-- `src/status_board.py`: CLI, rendering and the Textual app
+- `src/status_board.py`: CLI and the Textual app
 - `src/utils/statusboard_tools.py`: config discovery, validation and one
   fetcher per panel type
+- `src/utils/board_tools.py`: which bars a context has, reading cron boards
+  and deploy reports, and what counts as a problem
+- `src/utils/render_tools.py`: drawing bars and bands at any width
 - `src/utils/claude_usage_probe.py`: the stdlib-only probe piped to a host
   for `claude_usage`
 - `src/utils/wizard_tools.py`: the `--add` wizard

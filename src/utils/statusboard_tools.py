@@ -40,6 +40,9 @@ from readable_utils.ssh_tools import (  # noqa: F401 - options/destination re-ex
 # Variables #
 
 PANEL_TYPES = ("ssh_command", "github_prs", "bitbucket_prs", "http_checks", "claude_usage")
+# How an ssh_command panel's output is read: a cron board, a deploy report
+# (both in board_tools), or shown line by line
+VIEWS = ("text", "jobs", "deploys")
 
 # Per-type defaults: refresh interval (seconds) and, where relevant, timeouts
 DEFAULT_INTERVALS = {
@@ -54,9 +57,12 @@ DEFAULT_PROBE_TIMEOUT = 10
 # of the host-stats line is not reusable here).
 SITE_MARKER = "==SITE=="
 HTTP_CHECK_MARKER = "==CHECK=="
-# grouped http_checks panels also look up each site name; one marker line per name
+# sites pinned to a machine are also looked up by name; one marker line per name
 DNS_MARKER = "==DNS=="
 IPV4 = re.compile(r"\d{1,3}(\.\d{1,3}){3}")
+HEX_COLOR = re.compile(r"#[0-9a-fA-F]{6}")
+# the board color of a context whose config sets none
+DEFAULT_COLOR = "#9fb0c3"
 DEFAULT_GITHUB_API = "https://api.github.com"
 # claude_usage: the stdlib-only script piped to `python3 -` on the panel's host
 CLAUDE_USAGE_PROBE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "claude_usage_probe.py")
@@ -98,31 +104,31 @@ class PanelResult:
     """
     Outcome of one panel fetch.
 
-    kind is "ansi" (body: raw terminal text to render as-is), "links"
-    (body: list of {"text", "url", "meta"} rows the TUI turns into clickable
-    lines), "sites" (one row per checked site: status dot, status, name,
-    ip:port and, when it points at that box, the linked domain, see
-    http_check_rows) or "claude_usage" (body: the
-    probe's report dict). A failed
-    fetch has ok=False and the error text in body. stats is the parsed
+    kind is "ansi" (body: raw terminal text), "links" (body: one row per PR,
+    see _pr_row), "sites" (body: one row per checked site, see
+    http_check_rows) or "claude_usage" (body: the probe's report dict). A
+    failed fetch has ok=False and the error text in body. summary is the one
+    line the board shows when the mouse rests on a bar. stats is the parsed
     host-stats dict when the panel collects them (None otherwise, or when the
     remote failed to emit/parse them). alert marks a fetch that WORKED but
-    found something wrong (a site down) - the panel renders its rows normally
-    and is flagged like an error, instead of collapsing to an error message.
+    found something wrong, such as a site down. refused marks a fetch the
+    other end turned away for asking too often, which says nothing about what
+    the panel watches: the TUI keeps the numbers it already has.
     """
 
-    def __init__(self, ok, kind, body, summary="", stats=None, alert=False):
+    def __init__(self, ok, kind, body, summary="", stats=None, alert=False, refused=False):
         self.ok = ok
         self.kind = kind
         self.body = body
         self.summary = summary
         self.stats = stats
         self.alert = alert
+        self.refused = refused
         self.fetched_at = time.time()
 
     @classmethod
-    def error(cls, message):
-        return cls(False, "ansi", str(message), "error")
+    def error(cls, message, refused=False):
+        return cls(False, "ansi", str(message), "error", refused=refused)
 
 
 # %%
@@ -154,9 +160,10 @@ def load_panels(credentials_root, repo_root=None, config_path=None):
     """
     Load every discovered statusboard config, returning (panels, config_paths).
     Each panel is stamped with ``_base_dir`` (its config's repo root, which
-    env_file paths resolve against and whose host inventory is searched first)
-    and ``_config`` (for error messages). Panel names must be unique across
-    ALL loaded configs.
+    env_file paths resolve against and whose host inventory is searched
+    first), ``_config`` (for error messages), and what its config says about
+    the whole context: ``_context``, ``_color`` and ``_machines``. Panel names
+    must be unique across ALL loaded configs.
 
     Passing config_path (the --config test escape hatch) loads only that file,
     base_dir its containing directory, skipping discovery.
@@ -168,7 +175,8 @@ def load_panels(credentials_root, repo_root=None, config_path=None):
     panels = []
     seen: dict = {}
     for path, base_dir in located:
-        for panel in _parse_config_file(path):
+        config = _parse_config_file(path)
+        for panel in config["panels"]:
             if panel["name"] in seen:
                 raise ValueError(
                     f"Duplicate statusboard panel name '{panel['name']}' in {path} "
@@ -181,20 +189,71 @@ def load_panels(credentials_root, repo_root=None, config_path=None):
             # panel travels with ("acme", "personal", ...), or this repo's
             # own directory name for the root config
             panel["_context"] = overlay_context(base_dir)
+            panel["_color"] = config["color"]
+            panel["_machines"] = config["machines"]
+            _place_on_machines(panel, credentials_root)
             panels.append(panel)
     return panels, [path for path, _ in located]
 
 
 def _parse_config_file(config_path):
-    """Parse one statusboard config and validate the panel schema, returning a list of panel dicts."""
+    """
+    Parse and validate one statusboard config: a mapping with the context's
+    ``panels`` list, its ``color`` on the board, and optional ``machines``
+    (``{name: {about, note}}``, the text shown on a machine's bar).
+    """
     with open(config_path, "r", encoding="utf-8") as file_handle:
-        panels = yaml.safe_load(file_handle) or []
+        config = yaml.safe_load(file_handle) or {}
+    if not isinstance(config, dict):
+        raise ValueError(f"Statusboard config {config_path} must be a YAML mapping with a 'panels' list")
+    unknown = sorted(set(config) - {"color", "machines", "panels"})
+    if unknown:
+        raise ValueError(f"Statusboard config {config_path} has unknown keys: {', '.join(map(str, unknown))}")
+    color = config.get("color") or DEFAULT_COLOR
+    if not HEX_COLOR.fullmatch(str(color)):
+        raise ValueError(f"Statusboard config {config_path}: color must be a quoted \"#rrggbb\" value: {color}")
+    machines = config.get("machines") or {}
+    if not isinstance(machines, dict) or not all(isinstance(about, dict) for about in machines.values()):
+        raise ValueError(f"Statusboard config {config_path}: machines must map each name to {{about, note}}")
+    panels = config.get("panels") or []
     if not isinstance(panels, list):
-        raise ValueError(f"Statusboard config {config_path} must be a YAML list of panels")
+        raise ValueError(f"Statusboard config {config_path}: panels must be a list")
     for panel in panels:
         _validate_panel(panel, config_path)
         panel.setdefault("interval", DEFAULT_INTERVALS[panel["type"]])
-    return panels
+    return {"color": color, "machines": machines, "panels": panels}
+
+
+def _place_on_machines(panel, credentials_root):
+    """
+    Resolve which machine's bar a panel's rows go under. An ssh_command panel
+    sits on the machine it runs on, a site on its own ``machine`` or its
+    panel's. Inventory aliases become the inventory name, so a panel and a
+    site that name one box differently still share its bar; a name the
+    inventories do not know is kept as written. A site with a ``port`` and no
+    address of its own takes its machine's, for the ip:port on its row.
+    """
+    def locate(token):
+        try:
+            record = find_host(token, panel["_base_dir"], credentials_root)
+        except ValueError:
+            return token, None
+        return record["name"], record.get("hostname")
+
+    if panel["type"] == "ssh_command":
+        panel["machine"] = locate(panel.get("machine") or panel["host"])[0]
+    if panel["type"] != "http_checks":
+        return
+    known: dict = {}
+    for site in panel["sites"]:
+        token = site.get("machine") or panel.get("machine")
+        if not token:
+            continue
+        if token not in known:
+            known[token] = locate(token)
+        site["machine"], address = known[token]
+        if site.get("port") and IPV4.fullmatch(str(address)):
+            site["_address"] = address
 
 
 def _validate_panel(panel, config_path):
@@ -226,6 +285,10 @@ def _validate_panel(panel, config_path):
             f"Statusboard panel '{panel['name']}' in {config_path} "
             f"(type {panel['type']}) is missing required keys: {', '.join(missing)}"
         )
+    if panel.get("machine") is not None and not isinstance(panel["machine"], str):
+        raise ValueError(f"Statusboard panel '{panel['name']}' in {config_path}: machine must be a name")
+    if panel.get("view") is not None:
+        _validate_view(panel, config_path)
     if panel.get("log_link"):
         _validate_log_link(panel, config_path)
     if panel.get("alert_pattern") is not None:
@@ -236,6 +299,22 @@ def _validate_panel(panel, config_path):
         _validate_ignore_checks(panel, config_path)
     if panel["type"] == "claude_usage" and panel.get("jump") and not panel.get("host"):
         raise ValueError(f"Statusboard panel '{panel['name']}' in {config_path}: jump needs a host to hop to")
+
+
+def _validate_view(panel, config_path):
+    """
+    ``view`` says how to read an ssh_command panel's output: ``jobs`` (a cron
+    board), ``deploys`` (a deploy report) or ``text`` (the default). A jobs
+    view needs an ``alert_pattern``, the one thing that decides which rows
+    are failures: without it a failed job would sit among the healthy ones.
+    """
+    prefix = f"Statusboard panel '{panel['name']}' in {config_path}"
+    if panel["type"] != "ssh_command" or not panel.get("command"):
+        raise ValueError(f"{prefix}: view is only supported on ssh_command panels with a command")
+    if panel["view"] not in VIEWS:
+        raise ValueError(f"{prefix}: view must be one of {', '.join(VIEWS)}")
+    if panel["view"] == "jobs" and not panel.get("alert_pattern"):
+        raise ValueError(f"{prefix}: view: jobs needs an alert_pattern to tell a failed row")
 
 
 def _validate_ignore_checks(panel, config_path):
@@ -261,47 +340,57 @@ def _validate_ignore_checks(panel, config_path):
 def _validate_sites(panel, config_path):
     """
     ``sites`` is a non-empty list of ``{url, name?, expect?, insecure?,
-    resolve?, group?, port?}`` mappings: ``expect`` is the status code (or
-    list of codes) that counts as up (default: any 2xx/3xx), ``insecure``
-    skips certificate verification for self-signed internal hosts,
-    ``resolve`` pins the url's host name to that IPv4 address (the box the
-    check is about, whatever DNS says today), ``group`` puts the row under
-    that header, and ``port`` is the port shown beside the address when the
-    app's own port differs from the url's (shown only, never probed). An optional ``host``/``jump`` pair moves
-    the probe to that machine (through the usual ssh chain) - a jump without
-    a host has nothing to hop to.
+    resolve?, machine?, port?, ip_link?}`` mappings: ``expect`` is the status
+    code (or list of codes) that counts as up (default: any 2xx/3xx),
+    ``insecure`` skips certificate verification for self-signed internal
+    hosts, ``resolve`` pins the url's host name to that IPv4 address (the box
+    the check is about, whatever DNS says today), ``machine`` names the
+    machine the site runs on (a panel-level ``machine`` covers every site),
+    ``port`` is the app's own port when it differs from the url's (shown and
+    linked, never probed), and ``ip_link: false`` shows the ip:port as plain
+    text, for a site that only answers to its name. An optional
+    ``host``/``jump`` pair moves the probe to that machine (through the usual
+    ssh chain) - a jump without a host has nothing to hop to.
     """
     prefix = f"Statusboard panel '{panel['name']}' in {config_path}"
     sites = panel["sites"]
     if not isinstance(sites, list) or not sites:
         raise ValueError(f"{prefix}: sites must be a non-empty list of {{url, name, expect, insecure}} mappings")
     for site in sites:
-        if not isinstance(site, dict) or not site.get("url"):
-            raise ValueError(f"{prefix}: every site needs a url: {site}")
-        if not re.match(r"https?://", str(site["url"])):
-            raise ValueError(f"{prefix}: site url must start with http:// or https://: {site['url']}")
-        expect = site.get("expect")
-        if expect is not None:
-            codes = expect if isinstance(expect, list) else [expect]
-            if not codes or not all(isinstance(code, int) and not isinstance(code, bool) for code in codes):
-                raise ValueError(f"{prefix}: site expect must be a status code or list of codes: {site['url']}")
-        resolve = site.get("resolve")
-        if resolve is not None and not IPV4.fullmatch(str(resolve)):
-            raise ValueError(f"{prefix}: site resolve must be an IPv4 address: {site['url']}")
-        port = site.get("port")
-        if port is not None and (isinstance(port, bool) or not isinstance(port, int)):
-            raise ValueError(f"{prefix}: site port must be a port number: {site['url']}")
-        if site.get("group") is not None and not isinstance(site["group"], str):
-            raise ValueError(f"{prefix}: site group must be a string: {site['url']}")
+        _validate_site(site, prefix)
     if panel.get("jump") and not panel.get("host"):
         raise ValueError(f"{prefix}: jump needs a host to hop to")
 
 
+def _validate_site(site, prefix):
+    """One entry of an http_checks panel's ``sites`` list."""
+    if not isinstance(site, dict) or not site.get("url"):
+        raise ValueError(f"{prefix}: every site needs a url: {site}")
+    if not re.match(r"https?://", str(site["url"])):
+        raise ValueError(f"{prefix}: site url must start with http:// or https://: {site['url']}")
+    expect = site.get("expect")
+    if expect is not None:
+        codes = expect if isinstance(expect, list) else [expect]
+        if not codes or not all(isinstance(code, int) and not isinstance(code, bool) for code in codes):
+            raise ValueError(f"{prefix}: site expect must be a status code or list of codes: {site['url']}")
+    resolve = site.get("resolve")
+    if resolve is not None and not IPV4.fullmatch(str(resolve)):
+        raise ValueError(f"{prefix}: site resolve must be an IPv4 address: {site['url']}")
+    port = site.get("port")
+    if port is not None and (isinstance(port, bool) or not isinstance(port, int)):
+        raise ValueError(f"{prefix}: site port must be a port number: {site['url']}")
+    if site.get("machine") is not None and not isinstance(site["machine"], str):
+        raise ValueError(f"{prefix}: site machine must be a name: {site['url']}")
+    if not isinstance(site.get("ip_link", True), bool):
+        raise ValueError(f"{prefix}: site ip_link must be true or false: {site['url']}")
+
+
 def _validate_alert_pattern(panel, config_path):
     """
-    ``alert_pattern`` flags an ssh_command panel like a down site: a regex
-    matched against each line of the output (colors stripped), and any match
-    gives the panel a red border while its rows still render.
+    ``alert_pattern`` flags lines of an ssh_command panel like a down site: a
+    regex matched against each line of the output (colors stripped). A
+    matching line is red, turns its machine's dot red and is counted on its
+    context's band; on a ``view: jobs`` board it is a failed job.
     """
     prefix = f"Statusboard panel '{panel['name']}' in {config_path}"
     if panel["type"] != "ssh_command":
@@ -440,6 +529,21 @@ def _parse_env_file(path):
 # Fetchers #
 
 
+def ssh_route(panel, credentials_root):
+    """The machine a panel's command runs on, and the one it is reached through, by their inventory names."""
+    tokens = [panel[key] for key in ("host", "jump") if panel.get(key)]
+    return " through ".join(find_host(token, panel["_base_dir"], credentials_root)["name"] for token in tokens)
+
+
+def ssh_failure(panel, credentials_root, completed):
+    """Why a panel's command brought nothing back: ssh never got there (it exits 255 itself) or the command failed."""
+    route = ssh_route(panel, credentials_root)
+    detail = completed.stderr.strip() or "no error message"
+    if completed.returncode == 255:
+        return f"ssh to {route} failed: {detail}"
+    return f"the command on {route} exited {completed.returncode}: {detail}"
+
+
 def fetch_ssh_command(panel, credentials_root, local_hostname=""):
     """Run the panel's command over ssh (through the jump hop if configured) and capture its output."""
     argv = build_ssh_argv(panel, credentials_root, local_hostname)
@@ -458,12 +562,11 @@ def fetch_ssh_command(panel, credentials_root, local_hostname=""):
             stdin=subprocess.DEVNULL,
         )
     except subprocess.TimeoutExpired:
-        return PanelResult.error(f"ssh timed out after {timeout}s: {' '.join(argv[:-1])}")
+        return PanelResult.error(f"ssh to {ssh_route(panel, credentials_root)} timed out after {timeout}s")
     except FileNotFoundError:
         return PanelResult.error("ssh not found on PATH")
     if completed.returncode != 0 and not completed.stdout.strip():
-        detail = completed.stderr.strip() or f"ssh exited {completed.returncode}"
-        return PanelResult.error(detail)
+        return PanelResult.error(ssh_failure(panel, credentials_root, completed))
     output = completed.stdout.rstrip()
     stats = None
     if panel.get("host_stats"):
@@ -527,14 +630,15 @@ def http_checks_command(panel):
 
 def dns_names(sites):
     """
-    The host names a grouped panel looks up, in config order: every non-IP
-    url host of a site that sits under a group. Ungrouped panels look up
-    nothing, so they probe exactly as before.
+    The host names a panel looks up, in config order: those of the sites
+    pinned to a box with ``resolve``, where DNS may be sending the name
+    somewhere else. A site probed by its plain url was reached through DNS
+    already, so there is nothing to look up.
     """
     names = []
     for site in sites:
         host = urlparse(str(site["url"])).hostname or ""
-        if site.get("group") and host and not IPV4.fullmatch(host) and host not in names:
+        if site.get("machine") and site.get("resolve") and not IPV4.fullmatch(host) and host not in names:
             names.append(host)
     return names
 
@@ -566,35 +670,38 @@ def resolve_locally(names):
 
 
 def site_address(site):
-    """The IP a site's check is pinned to: its resolve, else its url host when that is already an IP."""
+    """
+    The IP a site's row shows: the one its check is pinned to, its url's host
+    when that is already an IP, else its machine's (see _place_on_machines).
+    """
     host = urlparse(str(site["url"])).hostname or ""
-    return site.get("resolve") or (host if IPV4.fullmatch(host) else None)
+    return site.get("resolve") or (host if IPV4.fullmatch(host) else site.get("_address"))
 
 
-def group_addresses(sites):
-    """{group: {ip, ...}}: the addresses each group's sites are pinned to."""
+def machine_addresses(sites):
+    """{machine: {ip, ...}}: the addresses each machine's sites sit on."""
     addresses: dict = {}
     for site in sites:
-        if site.get("group") and site_address(site):
-            addresses.setdefault(site["group"], set()).add(site_address(site))
+        if site.get("machine") and site_address(site):
+            addresses.setdefault(site["machine"], set()).add(site_address(site))
     return addresses
 
 
 def domains_here(sites, dns):
     """
-    Per site, whether its domain points at the box the row sits under: True
-    when its DNS answer is one of that group's addresses, False when it
+    Per site, whether its domain points at the machine the row sits under:
+    True when its DNS answer is one of that machine's addresses, False when it
     points anywhere else or does not resolve, None when there is nothing to
-    judge by (no group, or the name was not looked up).
+    judge by (the name was not looked up).
     """
-    addresses = group_addresses(sites)
+    addresses = machine_addresses(sites)
     here = []
     for site in sites:
         host = urlparse(str(site["url"])).hostname or ""
-        if not site.get("group") or host not in dns:
+        if not site.get("resolve") or host not in dns:
             here.append(None)
         else:
-            here.append(bool(set(dns[host]) & addresses.get(site["group"], set())))
+            here.append(bool(set(dns[host]) & addresses.get(site.get("machine"), set())))
     return here
 
 
@@ -659,48 +766,56 @@ def site_label(site):
 
 
 def site_endpoint(site):
-    """``ip:port`` for a site pinned to an address (its ``port`` when set, else the url's), else None."""
+    """
+    ``(ip:port, url)`` for a site with an address: its ``port`` when set, else
+    the url's. The url opens the same page straight from that ip:port, and is
+    None with ``ip_link: false``. An app's own ``port`` is plain http, the
+    proxy in front of it being what adds https.
+    """
     address = site_address(site)
     if not address:
-        return None
+        return None, None
     parsed = urlparse(str(site["url"]))
-    port = site.get("port") or parsed.port or (443 if parsed.scheme == "https" else 80)
-    return f"{address}:{port}"
+    url_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    port = site.get("port") or url_port
+    endpoint = f"{address}:{port}"
+    if not site.get("ip_link", True):
+        return endpoint, None
+    scheme = parsed.scheme if port == url_port else "http"
+    return endpoint, parsed._replace(scheme=scheme, netloc=endpoint).geturl()
 
 
 def http_check_rows(sites, checks, here=None):
     """
     Turn per-site probe results into rows and a summary. Returns (rows,
-    summary, down_count). Each row leads with a status dot like the cron
-    board, then the bare status, the name, the ``ip:port`` it was checked at
-    (plain text) and its domain (the link, opening the site's url) - left
-    out when ``here`` says DNS sends that domain to another box. A down
-    row carries curl's reason, if any, in ``reason``.
+    summary, down_count). Each row has the site's ``name``, its ``status``
+    (the response time when up, the code or DOWN when not), the ``endpoint``
+    (ip:port) with the ``ip_url`` it opens, and the ``domain`` with the
+    ``url`` it opens - no domain when ``here`` says DNS sends it to another
+    box. A down row carries curl's reason, if any, in ``reason``.
     """
     here = here or [None] * len(sites)
     rows, down = [], 0
     for site, check, points_here in zip(sites, checks, here):
         up = site_is_up(site, check)
         if up:
-            status = f"{check['code']} · {check['seconds'] * 1000:.0f}ms"
+            status = f"{check['seconds'] * 1000:.0f}ms"
         else:
             down += 1
-            status = f"DOWN · {check['code']}" if check["code"] else "DOWN"
+            status = str(check["code"] or "DOWN")
         host = urlparse(str(site["url"])).hostname or ""
         has_domain = bool(host) and not IPV4.fullmatch(host) and points_here is not False
+        endpoint, ip_url = site_endpoint(site)
         rows.append({
             "up": up,
-            "badge": "●",
-            "badge_style": "bold green" if up else "bold red",
+            "name": site_label(site),
             "status": status,
-            "status_style": "dim" if up else "bold red",
-            "text": site_label(site),
-            "endpoint": site_endpoint(site),
+            "endpoint": endpoint,
+            "ip_url": ip_url,
             "domain": host if has_domain else None,
             "url": str(site["url"]),
             "reason": None if up else check["error"],
-            "group": site.get("group"),
-            "dim": False,
+            "machine": site.get("machine"),
         })
     up_count = len(sites) - down
     summary = f"all {up_count} up" if not down else f"{up_count} up · {down} DOWN"
@@ -753,14 +868,14 @@ def fetch_http_checks(panel, credentials_root, local_hostname=""):
                 timeout=timeout, stdin=subprocess.DEVNULL,
             )
         except subprocess.TimeoutExpired:
-            return PanelResult.error(f"ssh timed out after {timeout}s: {' '.join(argv[:-1])}")
+            return PanelResult.error(f"ssh to {ssh_route(panel, credentials_root)} timed out after {timeout}s")
         except FileNotFoundError:
             return PanelResult.error("ssh not found on PATH")
         # the script's exit status is the LAST curl's, so a down site makes
         # ssh exit non-zero with the probe output intact - only an empty
         # stdout means the chain itself failed
         if not completed.stdout.strip():
-            return PanelResult.error(completed.stderr.strip() or f"ssh exited {completed.returncode}")
+            return PanelResult.error(ssh_failure(panel, credentials_root, completed))
         outputs = split_site_blocks(completed.stdout)
         dns = parse_dns_blocks(completed.stdout)
     checks = [parse_http_check(outputs.get(index, "")) for index in range(len(sites))]
@@ -791,13 +906,16 @@ def run_claude_usage_probe(panel, credentials_root, local_hostname=""):
             argv, input=script, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout,
         )
     except subprocess.TimeoutExpired:
-        return None, f"claude usage probe timed out after {timeout}s"
+        where = f"ssh to {ssh_route(panel, credentials_root)}" if argv[0] == "ssh" else "the usage probe"
+        return None, f"{where} timed out after {timeout}s"
     except FileNotFoundError:
         return None, f"{argv[0]} not found on PATH"
     lines = completed.stdout.strip().splitlines()
     try:
         return json.loads(lines[-1]), None
     except (IndexError, ValueError):
+        if argv[0] == "ssh":
+            return None, ssh_failure(panel, credentials_root, completed)
         return None, completed.stderr.strip() or completed.stdout.strip() or f"probe exited {completed.returncode}"
 
 
@@ -848,9 +966,7 @@ def claude_spend(usage):
     """
     The usage-credits row (``{"label", "percent", "used", "limit"}``, money
     already formatted) when the account has credits switched on, else None.
-    UNVERIFIED beyond a disabled personal account: the amounts are read as
-    minor units scaled by their exponent, the way the disabled block reports
-    its zero.
+    The amounts are minor units scaled by their exponent.
     """
     spend = usage.get("spend") or {}
     if not spend.get("enabled"):
@@ -859,8 +975,9 @@ def claude_spend(usage):
     def money(amount):
         if not isinstance(amount, dict) or amount.get("amount_minor") is None:
             return None
-        value = amount["amount_minor"] / 10 ** int(amount.get("exponent") or 0)
-        return f"{value:,.2f} {amount.get('currency') or ''}".strip()
+        value = f"{amount['amount_minor'] / 10 ** int(amount.get('exponent') or 0):,.2f}".removesuffix(".00")
+        currency = amount.get("currency") or ""
+        return f"${value}" if currency == "USD" else f"{value} {currency}".strip()
 
     return {
         "label": "credits",
@@ -916,7 +1033,7 @@ def fetch_claude_usage(panel, credentials_root, local_hostname=""):
     if report.get("error"):
         where = f" on {report['host']}" if report.get("host") else ""
         plan = claude_plan_label(report) if report.get("mode") == "subscription" else report.get("mode")
-        return PanelResult.error(f"{plan}{where}: {report['error']}")
+        return PanelResult.error(f"{plan}{where}: {report['error']}", refused=report.get("refused", False))
     if report["mode"] == "bedrock":
         today = report["tokens"]["today"]
         summary = f"bedrock · {compact_count(today['output'])} out today"
@@ -1293,7 +1410,7 @@ def _my_review_noun(state):
 
 
 def pr_summary(ready, not_ready, own, own_drafts):
-    """The panel subtitle: one count per group, drafts only when there are any."""
+    """One count per group, drafts only when there are any."""
     summary = f"{ready} ready · {not_ready} not ready · {own} yours"
     if own_drafts:
         summary += f" · {own_drafts} drafts"
@@ -1312,25 +1429,27 @@ def _own_pr_verdict(others):
 def _github_row(item, badge, badge_style, note, checks=None, group=None, subgroup=None, dim=False):
     repo = item["repository_url"].split("/repos/", 1)[-1]
     return _pr_row(
-        badge, badge_style, f"{repo}#{item['number']}  {item['title']}", item["html_url"],
+        badge, badge_style, f"{repo}#{item['number']}", item["title"], item["html_url"],
         item["user"]["login"], item["updated_at"], note, checks, group, subgroup, dim,
     )
 
 
-def _pr_row(badge, badge_style, text, url, author, updated_at, note, checks, group, subgroup, dim):
+def _pr_row(badge, badge_style, ref, title, url, author, updated_at, note, checks, group, subgroup, dim):
     """
-    One PR link row. ``checks`` is the summarize_checks() result (None when
-    the head's checks were not fetched), rendered by the TUI as the
-    lint/tests/sonar columns ahead of ``meta``; ``group``/``subgroup`` are the
-    headers the row sits under.
+    One PR row: ``ref`` is its repo#number and ``meta`` its author, age and
+    note. ``checks`` is the summarize_checks() result (None when the head's
+    checks were not fetched), drawn as the lint/tests/sonar columns ahead of
+    ``meta``. ``group``/``subgroup`` say whose move it is: the bar counts
+    them and the rows are ordered by them.
     """
-    meta = f"by {author} · updated {_age(updated_at)} ago"
+    meta = f"{author} · {_age(updated_at)}"
     if note:
         meta += f" · {note}"
     return {
         "badge": badge,
         "badge_style": badge_style,
-        "text": text,
+        "ref": ref,
+        "title": title,
         "url": url,
         "meta": meta,
         "checks": checks,
@@ -1602,7 +1721,7 @@ def _bitbucket_verdict(others):
 
 def _bitbucket_row(repo, pr, badge, badge_style, note, checks=None, group=None, subgroup=None, dim=False):
     return _pr_row(
-        badge, badge_style, f"{repo}#{pr['id']}  {pr['title']}", pr["links"]["html"]["href"],
+        badge, badge_style, f"{repo}#{pr['id']}", pr["title"], pr["links"]["html"]["href"],
         pr["author"]["display_name"], pr["updated_on"], note, checks, group, subgroup, dim,
     )
 

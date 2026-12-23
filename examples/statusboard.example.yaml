@@ -6,21 +6,36 @@
 #   - or statusboard.yaml at the root of THIS repo (tracked and public, so
 #     secrets-free panels only)
 #
-# The file is a YAML list of panels. Panel names must be unique across ALL
-# loaded configs. Run `python src/status_board.py --add` for a wizard that
-# writes these entries for you.
+# One file is one context: one section of the board. Panel names must be
+# unique across ALL loaded configs. Run `python src/status_board.py --add` for
+# a wizard that writes the panel entries for you (keep `panels:` last).
 
+# This context's color on the board, quoted (the # would start a comment).
+color: "#6ea8fe"
+
+# Optional: what a machine's bar says after its name, and a note where its
+# meters would be. Panels find their machine by inventory name or alias; sites
+# name theirs with `machine`, which can also be something that is no host.
+machines:
+  vm-01:
+    about: Linux jobs
+  acme-web:
+    about: 10.0.0.30 · shared web server
+    note: every site is on port 80, so open them by name
+
+panels:
 # --- ssh_command: run a command on a remote machine and show its output ----
 - name: acme_vm_cron_jobs
   type: ssh_command
   host: sshacmevm            # inventory name or alias (see hosts.example.json)
   jump: sshacme              # optional jump hop, resolved from the same inventories
   command: "bash ~/scripts/job_status.sh"
-  host_stats: true           # optional: pin htop-style disk/cpu/mem meters below the output
-  log_link:                  # optional: click a row to live-follow its log
+  view: jobs                 # how to read the output: jobs, deploys, or text (default)
+  alert_pattern: '^● FAIL'   # which rows have failed (required for jobs, optional for text)
+  host_stats: true           # optional: disk/cpu/mem meters on the machine's bar
+  log_link:                  # optional: click a job to live-follow its log
     pattern: '^[●○] \S+ +(\S+)'          # first capture group = the job token
     command: "tail -n 200 -F ~/logs/{job}.log"
-  alert_pattern: '^● FAIL'   # optional: red border when any output line matches (colors stripped)
   interval: 300              # seconds between refreshes (default 300 for ssh_command)
   timeout: 90                # optional ssh timeout, default 60
 
@@ -48,17 +63,21 @@
 # --- http_checks: is each site up? one curl GET per site -------------------
 - name: acme_sites
   type: http_checks
+  machine: sshacmevm          # optional: the machine these sites run on (per site too)
   sites:
     - name: intranet          # optional label; defaults to the url's host
       url: https://intranet.acme.internal/
       insecure: true          # optional: skip cert verification (self-signed)
-    - name: api health
-      url: https://intranet.acme.internal/api/health
-      insecure: true
+      port: 5001              # optional: the app's own port, for the ip:port link
     - url: http://10.0.0.20:8000/api/health
     - name: sso portal
       url: https://portal.acme.internal/
       expect: [200, 302, 401] # optional: codes that count as up (default any 2xx/3xx)
+    - name: wiki
+      url: http://wiki.acme.internal/
+      machine: acme-web       # this one runs somewhere else
+      resolve: 10.0.0.30      # optional: check it on this box, whatever DNS says
+      ip_link: false          # optional: its ip:port alone does not open it
   host: sshacmevm             # optional: probe FROM this host (through the ssh chain)
   jump: sshacme               #   instead of from the machine running the board
   browser: edge               # optional: open clicked sites in this browser

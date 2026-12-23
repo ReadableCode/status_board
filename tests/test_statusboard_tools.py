@@ -34,7 +34,7 @@ def make_credentials_repo(root, context, panels=None, hosts=None):
     repo = os.path.join(str(root), f"{context}_credentials")
     os.makedirs(repo, exist_ok=True)
     if panels is not None:
-        write_yaml(os.path.join(repo, f"{context}_statusboard.yaml"), panels)
+        write_yaml(os.path.join(repo, f"{context}_statusboard.yaml"), {"panels": panels})
     if hosts is not None:
         with open(os.path.join(repo, f"{context}_hosts.json"), "w", encoding="utf-8") as file_handle:
             json.dump({"hosts": hosts}, file_handle)
@@ -56,7 +56,7 @@ def test_discover_finds_overlays_and_repo_root_config(tmp_path):
     make_credentials_repo(tmp_path, "acme", panels=[])
     make_credentials_repo(tmp_path, "empty")  # no config -> contributes nothing
     repo_root = os.path.join(str(tmp_path), "dotfiles")
-    write_yaml(os.path.join(repo_root, "statusboard.yaml"), [])
+    write_yaml(os.path.join(repo_root, "statusboard.yaml"), {"panels": []})
     configs = statusboard_tools.discover_statusboard_configs(str(tmp_path), repo_root)
     assert [os.path.basename(path) for path, _ in configs] == ["statusboard.yaml", "acme_statusboard.yaml"]
 
@@ -68,6 +68,68 @@ def test_load_panels_stamps_base_dir_context_and_defaults_interval(tmp_path):
     assert panels[0]["_base_dir"] == repo
     assert panels[0]["_context"] == "acme"
     assert panels[0]["interval"] == statusboard_tools.DEFAULT_INTERVALS["ssh_command"]
+
+
+def test_load_panels_stamps_color_and_machines(tmp_path):
+    repo = make_credentials_repo(tmp_path, "acme")
+    machines = {"vm-01": {"about": "Linux jobs"}}
+    write_yaml(os.path.join(repo, "acme_statusboard.yaml"),
+               {"color": "#6ea8fe", "machines": machines, "panels": [SSH_PANEL]})
+    make_credentials_repo(tmp_path, "beta", panels=[{"name": "gh", "type": "github_prs", "token_env": "T"}])
+    (jobs, github), _ = statusboard_tools.load_panels(str(tmp_path))
+    assert jobs["_color"] == "#6ea8fe" and jobs["_machines"] == machines
+    assert github["_color"] == statusboard_tools.DEFAULT_COLOR and github["_machines"] == {}
+
+
+@pytest.mark.parametrize(
+    "config, match",
+    [
+        ([SSH_PANEL], "must be a YAML mapping with a 'panels' list"),
+        ({"colour": "#6ea8fe", "panels": []}, "unknown keys: colour"),
+        ({"color": "purple", "panels": []}, "color must be a quoted"),
+        ({"machines": ["vm-01"], "panels": []}, "machines must map"),
+        ({"machines": {"vm-01": "Linux"}, "panels": []}, "machines must map"),
+        ({"panels": {"name": "x"}}, "panels must be a list"),
+    ],
+)
+def test_config_file_validation(tmp_path, config, match):
+    repo = make_credentials_repo(tmp_path, "acme")
+    write_yaml(os.path.join(repo, "acme_statusboard.yaml"), config)
+    with pytest.raises(ValueError, match=match):
+        statusboard_tools.load_panels(str(tmp_path))
+
+
+def test_panels_and_sites_find_their_machine_through_the_inventory(tmp_path):
+    sites = {"name": "s", "type": "http_checks", "machine": "sshvm", "sites": [
+        {"url": "https://app.example.test/", "port": 5001},
+        {"url": "https://wiki.example.test/", "machine": "cluster", "port": 80},
+        {"url": "https://portal.example.test/"},
+    ]}
+    loose = {"name": "l", "type": "http_checks", "sites": [{"url": "https://loose.example.test/"}]}
+    unknown = dict(SSH_PANEL, name="other", host="sshnowhere")
+    make_credentials_repo(tmp_path, "acme", panels=[SSH_PANEL, sites, loose, unknown], hosts=ACME_HOSTS)
+    panels, _ = statusboard_tools.load_panels(str(tmp_path))
+    assert panels[0]["machine"] == "vm-01"      # alias -> inventory name, so both share one bar
+    assert [site["machine"] for site in panels[1]["sites"]] == ["vm-01", "cluster", "vm-01"]
+    # its own port at the machine's address; no inventory entry or no port, no address
+    assert [statusboard_tools.site_endpoint(site)[0] for site in panels[1]["sites"]] == ["10.0.0.20:5001", None, None]
+    assert "machine" not in panels[2]["sites"][0]
+    assert panels[3]["machine"] == "sshnowhere"
+
+
+@pytest.mark.parametrize(
+    "extra, match",
+    [
+        ({"view": "table"}, "view must be one of text, jobs, deploys"),
+        ({"view": "jobs"}, "needs an alert_pattern"),
+        ({"view": "deploys", "command": None, "host_stats": True}, "with a command"),
+        ({"machine": 3}, "machine must be a name"),
+    ],
+)
+def test_view_and_machine_validation(tmp_path, extra, match):
+    make_credentials_repo(tmp_path, "acme", panels=[dict(SSH_PANEL, **extra)])
+    with pytest.raises(ValueError, match=match):
+        statusboard_tools.load_panels(str(tmp_path))
 
 
 def test_load_panels_rejects_duplicate_names(tmp_path):
@@ -264,7 +326,7 @@ def test_log_link_valid_loads(tmp_path):
 
 
 def test_load_panels_single_config_escape_hatch(tmp_path):
-    config_path = write_yaml(os.path.join(str(tmp_path), "solo.yaml"), [SSH_PANEL])
+    config_path = write_yaml(os.path.join(str(tmp_path), "solo.yaml"), {"panels": [SSH_PANEL]})
     panels, config_paths = statusboard_tools.load_panels("/nonexistent", config_path=config_path)
     assert config_paths == [config_path]
     assert panels[0]["_base_dir"] == str(tmp_path)
@@ -400,7 +462,7 @@ def test_browser_open_argv():
 
 
 def test_ramp_style_scales_green_to_red():
-    from src.status_board import ramp_style
+    from readable_utils.host_stats_tools import ramp_style
 
     def rgb(fraction):
         color = ramp_style(fraction)
@@ -414,7 +476,7 @@ def test_ramp_style_scales_green_to_red():
 
 
 def test_stats_renderable_meters_and_values():
-    from src.status_board import (
+    from readable_utils.host_stats_tools import (
         METER_EMPTY,
         METER_FILLED,
         METER_WIDTH,
@@ -448,7 +510,7 @@ def test_stats_renderable_meters_and_values():
 
 
 def test_stats_renderable_handles_missing_stats():
-    from src.status_board import stats_renderable
+    from readable_utils.host_stats_tools import stats_renderable
 
     assert "unavailable" in stats_renderable(None).plain
 
@@ -459,7 +521,7 @@ def test_stats_renderable_handles_missing_stats():
 
 def test_mark_log_links_marks_job_tokens():
     from rich.text import Text
-    from src.status_board import mark_log_links
+    from utils.render_tools import mark_log_links
 
     board = (
         "cron job status  (2026-07-22)\n"
@@ -838,14 +900,14 @@ def test_summarize_checks_ignore_rules_by_repo_and_name():
     ],
 )
 def test_ignore_checks_validation(tmp_path, panel, match):
-    (tmp_path / "statusboard.yaml").write_text(yaml.safe_dump([panel]))
+    (tmp_path / "statusboard.yaml").write_text(yaml.safe_dump({"panels": [panel]}))
     with pytest.raises(ValueError, match=match):
         statusboard_tools.load_panels(tmp_path, tmp_path)
 
 
 def test_ignore_checks_valid_loads(tmp_path):
     panel = {"name": "x", "type": "github_prs", "token_env": "T", "ignore_checks": [{"repo": "a", "name": "sonar"}]}
-    (tmp_path / "statusboard.yaml").write_text(yaml.safe_dump([panel]))
+    (tmp_path / "statusboard.yaml").write_text(yaml.safe_dump({"panels": [panel]}))
     panels, _ = statusboard_tools.load_panels(tmp_path, tmp_path)
     assert panels[0]["ignore_checks"] == [{"repo": "a", "name": "sonar"}]
 
@@ -884,7 +946,7 @@ def test_classify_bitbucket_prs_buckets_and_order():
     ]
     assert summary == "1 ready · 1 not ready · 1 yours"
     assert "your PR · ✓ approved" in rows[-1]["meta"]
-    assert rows[0]["text"] == "repo#1  PR 1"
+    assert (rows[0]["ref"], rows[0]["title"]) == ("repo#1", "PR 1")
     assert [r["subgroup"] for r in rows] == [SUB_READY, SUB_NOT_READY, SUB_OPEN]
 
 
@@ -1110,7 +1172,8 @@ SITES_PANEL = {"name": "acme_sites", "type": "http_checks", "sites": SITES}
         ({"name": "x", "type": "http_checks", "sites": [{"url": "http://x"}], "jump": "j"}, "jump needs a host"),
         ({"name": "x", "type": "http_checks", "sites": [{"url": "http://x", "resolve": "box"}]}, "IPv4"),
         ({"name": "x", "type": "http_checks", "sites": [{"url": "http://x", "port": "80"}]}, "port number"),
-        ({"name": "x", "type": "http_checks", "sites": [{"url": "http://x", "group": 3}]}, "group must be"),
+        ({"name": "x", "type": "http_checks", "sites": [{"url": "http://x", "machine": 3}]}, "machine must be"),
+        ({"name": "x", "type": "http_checks", "sites": [{"url": "http://x", "ip_link": "no"}]}, "ip_link must be"),
         ({"name": "x", "type": "http_checks", "sites": [{"url": "http://x"}], "host_stats": True}, "only supported"),
     ],
 )
@@ -1149,18 +1212,6 @@ def test_curl_argv_resolve_pins_the_host_to_the_address():
     assert pinned("https://app.example.test/health") == "app.example.test:443:10.0.0.5"
     assert pinned("http://app.example.test:8080/") == "app.example.test:8080:10.0.0.5"
     assert "--resolve" not in statusboard_tools.curl_argv(SITES[0], 10)
-
-
-def test_http_check_rows_carry_group_endpoint_and_only_a_domain_that_points_here():
-    sites = [{"url": "http://app.example.test/", "name": "app", "group": "box-a · 10.0.0.5", "resolve": "10.0.0.5",
-              "port": 5001}, {"url": "https://other.example.test/", "resolve": "10.0.0.6"}, {"url": "http://x.test/"}]
-    checks = [{"code": 200, "seconds": 0.01, "error": None}] * 3
-    rows, _, _ = statusboard_tools.http_check_rows(sites, checks, [False, None, True])
-    assert rows[0]["group"] == "box-a · 10.0.0.5" and rows[0]["domain"] is None
-    assert rows[0]["endpoint"] == "10.0.0.5:5001" and rows[0]["url"] == "http://app.example.test/"
-    assert rows[1]["group"] is None and rows[1]["endpoint"] == "10.0.0.6:443"
-    assert rows[1]["domain"] == "other.example.test"
-    assert rows[2]["endpoint"] is None and rows[2]["domain"] == "x.test"
 
 
 def test_http_checks_command_one_block_per_site():
@@ -1219,6 +1270,37 @@ def test_site_label_defaults_to_host():
     assert statusboard_tools.site_label(SITES[1]) == "10.0.0.20:8000"
 
 
+def test_http_check_rows_carry_machine_endpoint_and_only_a_domain_that_points_here():
+    sites = [{"url": "http://app.example.test/", "name": "app", "machine": "box-a", "resolve": "10.0.0.5",
+              "port": 5001}, {"url": "https://other.example.test/", "resolve": "10.0.0.6"}, {"url": "http://x.test/"}]
+    checks = [{"code": 200, "seconds": 0.01, "error": None}] * 3
+    rows, _, _ = statusboard_tools.http_check_rows(sites, checks, [False, None, True])
+    assert rows[0]["machine"] == "box-a" and rows[0]["domain"] is None
+    assert rows[0]["endpoint"] == "10.0.0.5:5001" and rows[0]["url"] == "http://app.example.test/"
+    assert rows[1]["machine"] is None and rows[1]["endpoint"] == "10.0.0.6:443"
+    assert rows[1]["domain"] == "other.example.test"
+    assert rows[2]["endpoint"] is None and rows[2]["ip_url"] is None and rows[2]["domain"] == "x.test"
+
+
+@pytest.mark.parametrize(
+    "site, expected",
+    [
+        # the url's own port keeps its scheme and path
+        ({"url": "https://app.example.test/health", "resolve": "10.0.0.5"},
+         ("10.0.0.5:443", "https://10.0.0.5:443/health")),
+        ({"url": "http://10.0.0.5:8000/api"}, ("10.0.0.5:8000", "http://10.0.0.5:8000/api")),
+        # an app's own port behind an https proxy is plain http
+        ({"url": "https://app.example.test/", "resolve": "10.0.0.5", "port": 5001},
+         ("10.0.0.5:5001", "http://10.0.0.5:5001/")),
+        # shown, but it does not open the site by itself
+        ({"url": "http://app.example.test/", "resolve": "10.0.0.5", "ip_link": False}, ("10.0.0.5:80", None)),
+        ({"url": "http://app.example.test/", "port": 5001}, (None, None)),
+    ],
+)
+def test_site_endpoint_opens_the_site_by_address(site, expected):
+    assert statusboard_tools.site_endpoint(site) == expected
+
+
 def test_http_check_rows_and_summary():
     checks = [
         {"code": 200, "seconds": 0.014, "error": None},
@@ -1228,18 +1310,16 @@ def test_http_check_rows_and_summary():
     rows, summary, down = statusboard_tools.http_check_rows(SITES, checks)
     assert summary == "2 up · 1 DOWN" and down == 1
     assert [row["up"] for row in rows] == [True, False, True]
-    assert {row["badge"] for row in rows} == {"●"}
-    assert [row["badge_style"] for row in rows] == ["bold green", "bold red", "bold green"]
-    assert rows[0]["text"] == "intranet" and rows[0]["url"] == SITES[0]["url"]
+    assert rows[0]["name"] == "intranet" and rows[0]["url"] == SITES[0]["url"]
     assert rows[0]["domain"] == "intranet.acme.internal" and rows[0]["endpoint"] is None
-    assert rows[0]["status"] == "200 · 14ms" and rows[0]["reason"] is None
+    assert rows[0]["status"] == "14ms" and rows[0]["reason"] is None
     assert rows[1]["status"] == "DOWN" and rows[1]["reason"] == "(7) Failed to connect"
     assert rows[1]["domain"] is None and rows[1]["endpoint"] == "10.0.0.20:8000"
     rows, summary, down = statusboard_tools.http_check_rows(SITES[:1], checks[:1])
     assert summary == "all 1 up" and down == 0
     # a wrong status code is down with the code shown
     rows, _, _ = statusboard_tools.http_check_rows(SITES[1:2], [{"code": 502, "seconds": 0.1, "error": None}])
-    assert rows[0]["status"] == "DOWN · 502" and rows[0]["reason"] is None
+    assert rows[0]["status"] == "502" and rows[0]["reason"] is None
 
 
 def test_fetch_http_checks_remote_runs_one_ssh_and_flags_alert(tmp_path, monkeypatch):
@@ -1274,6 +1354,26 @@ def test_fetch_http_checks_remote_chain_failure_is_an_error(tmp_path, monkeypatc
     monkeypatch.setattr(statusboard_tools.subprocess, "run", fake_run)
     result = statusboard_tools.fetch_http_checks(panel, str(tmp_path), local_hostname="OTHERBOX")
     assert not result.ok and "No route to host" in result.body
+
+
+@pytest.mark.parametrize("returncode, stderr, body", [
+    (255, "banner exchange: invalid format\n", "ssh to {vm} through LAPTOP-1 failed: banner exchange: invalid format"),
+    (127, "bash: x.sh: not found", "the command on {vm} through LAPTOP-1 exited 127: bash: x.sh: not found"),
+    (1, "", "the command on {vm} through LAPTOP-1 exited 1: no error message"),
+])
+def test_a_failed_command_says_which_machine_and_whether_ssh_got_there(tmp_path, monkeypatch, returncode, stderr, body):
+    repo = make_credentials_repo(tmp_path, "acme", hosts=ACME_HOSTS)
+    panel = dict(SSH_PANEL, _base_dir=repo)
+
+    def fake_run(argv, **kwargs):
+        completed = make_fake_run("", returncode=returncode)()
+        completed.stderr = stderr
+        return completed
+
+    monkeypatch.setattr(statusboard_tools.subprocess, "run", fake_run)
+    result = statusboard_tools.fetch_ssh_command(panel, str(tmp_path), local_hostname="OTHERBOX")
+    vm = next(host["name"] for host in ACME_HOSTS if "sshvm" in host.get("aliases", []))
+    assert not result.ok and result.body == body.format(vm=vm)
 
 
 def test_fetch_http_checks_local_runs_curl_per_site(tmp_path, monkeypatch):
@@ -1334,31 +1434,6 @@ def test_fetch_http_checks_missing_curl_is_an_error(tmp_path, monkeypatch):
     assert not result.ok and "curl not found" in result.body
 
 
-def site_row(name, up=True, status="200 · 14ms", **extra):
-    row = {"up": up, "badge": "●", "badge_style": "bold green" if up else "bold red", "status": status,
-           "status_style": "dim" if up else "bold red", "text": name, "endpoint": None, "domain": f"{name}.test",
-           "url": f"https://{name}.test/", "reason": None, "group": None, "dim": False}
-    row.update(extra)
-    return row
-
-
-def render_plain(renderable, width):
-    from rich.console import Console
-
-    console = Console(width=width, color_system=None, force_terminal=False)
-    with console.capture() as capture:
-        console.print(renderable)
-    return [line.rstrip() for line in capture.get().splitlines()]
-
-
-def test_site_rows_keep_their_status_on_the_same_line():
-    from src.status_board import result_renderable
-
-    result = statusboard_tools.PanelResult(True, "sites", [site_row("intranet")], "all 1 up")
-    for tui in (False, True):
-        assert render_plain(result_renderable(result, tui=tui), 80) == ["● 200 · 14ms  intranet  intranet.test"]
-
-
 def test_fetch_bitbucket_prs_blames_the_app_password_only_on_401_403(monkeypatch):
     """A 5xx is Bitbucket's outage, not the credentials."""
 
@@ -1383,19 +1458,21 @@ def test_fetch_bitbucket_prs_blames_the_app_password_only_on_401_403(monkeypatch
 # %%
 
 
-GROUPED_SITES = [
-    {"group": "box-a", "name": "app prod", "url": "https://app.acme.internal/", "resolve": "10.0.0.5"},
-    {"group": "box-a", "name": "proxy", "url": "http://10.0.0.5/", "expect": 404},
-    {"group": "box-b", "name": "app dev", "url": "http://devapp.acme.internal/", "resolve": "10.0.0.6"},
-    {"group": "box-b", "name": "old app", "url": "http://app.acme.internal/", "resolve": "10.0.0.6"},
+PLACED_SITES = [
+    {"machine": "box-a", "name": "app prod", "url": "https://app.acme.internal/", "resolve": "10.0.0.5"},
+    {"machine": "box-a", "name": "proxy", "url": "http://10.0.0.5/", "expect": 404},
+    {"machine": "box-b", "name": "app dev", "url": "http://devapp.acme.internal/", "resolve": "10.0.0.6"},
+    {"machine": "box-b", "name": "old app", "url": "http://app.acme.internal/", "resolve": "10.0.0.6"},
 ]
 
 
-def test_dns_names_only_for_grouped_sites():
-    assert statusboard_tools.dns_names(GROUPED_SITES) == ["app.acme.internal", "devapp.acme.internal"]
+def test_dns_names_only_for_pinned_sites():
+    assert statusboard_tools.dns_names(PLACED_SITES) == ["app.acme.internal", "devapp.acme.internal"]
     assert statusboard_tools.dns_names(SITES) == []
+    # on a machine but reached through DNS already: nothing to look up, so its domain always shows
+    assert statusboard_tools.dns_names([{"machine": "box-a", "url": "https://app.acme.internal/", "port": 80}]) == []
     assert statusboard_tools.DNS_MARKER not in statusboard_tools.http_checks_command(SITES_PANEL)
-    command = statusboard_tools.http_checks_command({"sites": GROUPED_SITES})
+    command = statusboard_tools.http_checks_command({"sites": PLACED_SITES})
     assert f"echo '{statusboard_tools.DNS_MARKER} app.acme.internal'; getent ahostsv4 app.acme.internal" in command
 
 
@@ -1412,13 +1489,13 @@ def test_dns_blocks_split_from_site_blocks():
 def test_domains_here_only_where_dns_points_at_the_box():
     dns = {"app.acme.internal": ["10.0.0.5"], "devapp.acme.internal": []}
     # app prod sits on box-a where its name points; old app on box-b does not
-    assert statusboard_tools.domains_here(GROUPED_SITES, dns) == [True, None, False, False]
-    assert statusboard_tools.domains_here(GROUPED_SITES, {})[0] is None
+    assert statusboard_tools.domains_here(PLACED_SITES, dns) == [True, None, False, False]
+    assert statusboard_tools.domains_here(PLACED_SITES, {})[0] is None
 
 
 def test_fetch_http_checks_remote_drops_domains_pointing_elsewhere(tmp_path, monkeypatch):
     repo = make_credentials_repo(tmp_path, "acme", hosts=ACME_HOSTS)
-    panel = {"name": "x", "type": "http_checks", "sites": GROUPED_SITES, "host": "sshvm", "_base_dir": repo}
+    panel = {"name": "x", "type": "http_checks", "sites": PLACED_SITES, "host": "sshvm", "_base_dir": repo}
     output = "".join(f"==SITE== {index}\n==CHECK== 200 0.01\n" for index in range(4))
     output += "==DNS== app.acme.internal\n10.0.0.5\n==DNS== devapp.acme.internal\n10.0.0.6\n"
     monkeypatch.setattr(statusboard_tools.subprocess, "run", lambda argv, **kwargs: make_fake_run(output)())
@@ -1426,32 +1503,3 @@ def test_fetch_http_checks_remote_drops_domains_pointing_elsewhere(tmp_path, mon
     assert [row["domain"] for row in result.body] == [
         "app.acme.internal", None, "devapp.acme.internal", None,
     ]
-
-
-def test_site_table_puts_status_first_and_groups_under_headers():
-    from src.status_board import SiteTable
-
-    rows = [
-        site_row("app", group="box-a · 10.0.0.5", endpoint="10.0.0.5:5001"),
-        site_row("web", up=False, status="DOWN · 404", group="box-a · 10.0.0.5", endpoint="10.0.0.5:80"),
-        site_row("app", group="box-b · 10.0.0.6", endpoint="10.0.0.6:80", domain=None),
-        site_row("api", up=False, status="DOWN", group="box-b · 10.0.0.6", endpoint="10.0.0.6:8000",
-                 domain=None, reason="(7) Failed to connect"),
-    ]
-    assert render_plain(SiteTable(rows), 100) == [
-        "box-a · 10.0.0.5",
-        "● 200 · 14ms  app  10.0.0.5:5001  app.test",
-        "● DOWN · 404  web  10.0.0.5:80    web.test",
-        "",
-        "box-b · 10.0.0.6",
-        "● 200 · 14ms  app  10.0.0.6:80",
-        "● DOWN        api  10.0.0.6:8000  (7) Failed to connect",
-    ]
-
-
-def test_site_table_never_runs_past_the_width():
-    from src.status_board import SiteTable
-
-    rows = [site_row(f"site number {index}", endpoint="10.0.0.5:5001") for index in range(6)]
-    for width in (30, 45, 60, 90):
-        assert all(len(line) <= width for line in render_plain(SiteTable(rows), width))

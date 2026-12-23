@@ -3,45 +3,29 @@
 
 import argparse
 import platform
-import re
 import shlex
 import subprocess
 import sys
 import time
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from functools import partial
 from itertools import groupby
 
 from config import grandparent_dir, parent_dir
-from readable_utils.host_stats_tools import (  # noqa: F401 - meter pieces re-exported for callers/tests
-    METER_EMPTY,
-    METER_FILLED,
-    METER_WIDTH,
-    append_meter,
-    ramp_style,
-    stats_renderable,
-)
 from readable_utils.host_tools import get_uppercase_hostname
 from rich.console import Console
-from rich.measure import Measurement
-from rich.style import Style
 from rich.text import Text
-from utils.statusboard_tools import (
-    build_ssh_argv,
-    claude_plan_label,
-    claude_spend,
-    claude_usage_limits,
-    compact_count,
-    fetch_panel,
-    load_panels,
-)
+from utils.board_tools import context_bars
+from utils.render_tools import Lines, band_lines, bar_block, key_bar, key_lines
+from utils.statusboard_tools import build_ssh_argv, fetch_panel, load_panels
 
 # %%
 # Variables #
 
 REPO_ROOT = parent_dir
 CREDENTIALS_ROOT = grandparent_dir
+RETRY_SECONDS = 60  # how soon a panel whose fetch failed is tried again
 
 # Panel `browser:` values -> platform-specific launch names. Anything not in
 # this table is passed through as the app/binary name verbatim.
@@ -84,344 +68,31 @@ def open_link(url, browser=None):
 
 
 # %%
-# Rendering #
-# (the host-stats meters - ramp_style, stats_renderable, METER_* - live in
-# readable_utils.host_stats_tools, shared with herdstone)
-
-
-# How each PR check column state is drawn: the mark and its style.
-CHECK_MARKS = {
-    "pass": ("✓", "bold green"),
-    "fail": ("✗", "bold red"),
-    "pending": ("⧗", "yellow"),
-    "none": ("–", "dim"),
-    "hidden": ("?", "dim"),
-    "ignored": ("ignored", "dim"),
-}
-
-
-def legend_text():
-    """
-    Two-line key at the bottom of the board: the PR state badges, then the
-    check-column marks (shared with the site up/down marks).
-    """
-    text = Text()
-    for index, (badge, style, label) in enumerate([
-        ("✏", "bold red", "unsubmitted draft"),
-        ("●", "bold cyan", "needs your review"),
-        ("✋", "bold yellow", "waiting on author"),
-        ("💬", "dim", "you commented"),
-        ("⬆", "bold magenta", "your PR"),
-        ("◌", "dim", "draft"),
-    ]):
-        if index:
-            text.append("   ", style="dim")
-        text.append(badge, style=style)
-        text.append(f" {label}", style="dim")
-    text.append("\nchecks ", style="dim")
-    for index, (state, label) in enumerate([
-        ("pass", "passed"),
-        ("fail", "failed"),
-        ("pending", "running"),
-        ("none", "repo has no such check"),
-        ("hidden", "hidden from token"),
-    ]):
-        if index:
-            text.append("   ", style="dim")
-        mark, style = CHECK_MARKS[state]
-        text.append(mark, style=style)
-        text.append(f" {label}", style="dim")
-    text.append("     sites ", style="dim")
-    text.append("✓", style="bold green")
-    text.append(" up   ", style="dim")
-    text.append("✗", style="bold red")
-    text.append(" down", style="dim")
-    return text
-
-
-def checks_text(checks):
-    """
-    The check columns of one PR row: "lint ✓  tests ✓  sonar ✗", the same
-    three fixed-width columns on every row so they line up down the panel,
-    then the names behind a red or ignored column (or the hidden-token note).
-    """
-    text = Text()
-    for index, (slot, state) in enumerate(checks["slots"]):
-        if index:
-            text.append("  ")
-        text.append(f"{slot} ", style="dim")
-        mark, style = CHECK_MARKS[state]
-        text.append(mark, style=style)
-    return text
-
-
-def checks_tail(checks):
-    """What follows a row's meta when its checks have something to say."""
-    text = Text()
-    if checks["red"]:
-        text.append(f" · red: {', '.join(checks['red'])}", style="red")
-    if checks["ignored"]:
-        text.append(f" · ignored: {', '.join(checks['ignored'])}", style="dim")
-    if checks["hidden"]:
-        text.append(" · checks not visible to token", style="dim")
-    return text
-
-
-def mark_log_links(text, log_link, panel_name):
-    """
-    Make the job tokens in an ssh_command panel's rendered output clickable:
-    every first-capture-group match of log_link's pattern gets underlined and
-    wired to app.view_log, which pushes the log-follow pane for that job.
-    """
-    pattern = re.compile(log_link["pattern"], re.MULTILINE)
-    for match in pattern.finditer(text.plain):
-        start, end = match.span(1)
-        job = match.group(1)
-        text.stylize(
-            Style(underline=True, meta={"@click": f"app.view_log({panel_name!r}, {job!r})"}),
-            start,
-            end,
-        )
-    return text
-
-
-def reset_text(resets_at, now=None):
-    """
-    When a limit resets, in this machine's zone - a bare clock time today,
-    the weekday within the week, the date beyond - plus the countdown.
-    """
-    if resets_at is None:
-        return "no reset scheduled"
-    now = now or datetime.now(timezone.utc)
-    seconds = int((resets_at - now).total_seconds())
-    if seconds <= 0:
-        return "resetting now"
-    local = resets_at.astimezone()
-    if local.date() == now.astimezone().date():
-        when = local.strftime("%H:%M")
-    elif seconds < 6 * 86400:
-        when = local.strftime("%a %H:%M")
-    else:
-        when = local.strftime("%a %m-%d %H:%M")
-    days, rest = divmod(seconds, 86400)
-    hours, minutes = rest // 3600, rest % 3600 // 60
-    return f"resets {when} (in {days}d {hours}h)" if days else f"resets {when} (in {hours}h {minutes:02d}m)"
-
-
-def claude_usage_renderable(report, now=None):
-    """
-    A claude_usage panel body. On a claude.ai subscription: one htop-style
-    meter per plan limit (session, weekly, each model-scoped weekly) reading
-    used and left with the reset time, plus usage credits when enabled.
-    On Bedrock there is no allowance to meter, so it shows the configured
-    model and this host's Claude Code token tally for today and the last
-    7 days.
-    """
-    text = Text()
-    host = report.get("host") or "?"
-    if report["mode"] == "bedrock":
-        where = " · ".join(part for part in (report.get("model"), report.get("region")) if part)
-        text.append("bedrock", style="bold")
-        text.append(f" · {where} · on {host}\n", style="dim")
-        text.append("pay per token: no allowance, nothing resets\n", style="dim")
-        for index, (label, key) in enumerate((("today", "today"), ("7 days", "week"))):
-            tally = report["tokens"][key]
-            if index:
-                text.append("\n")
-            text.append(f"{label:<7}", style="bold")
-            text.append(f"{tally['turns']:>6} turns · ")
-            text.append(f"{compact_count(tally['output'])} out", style="bold")
-            text.append(
-                f" · {compact_count(tally['input'])} in · {compact_count(tally['cache_read'])} cache read"
-                f" · {compact_count(tally['cache_write'])} cache write",
-                style="dim",
-            )
-        return text
-
-    usage = report.get("usage") or {}
-    text.append(f"claude.ai {claude_plan_label(report)}", style="bold")
-    text.append(f" · on {host}", style="dim")
-    rows = claude_usage_limits(usage)
-    spend = claude_spend(usage)
-    if not rows and not spend:
-        text.append("\nno plan limits reported", style="dim")
-        return text
-    width = max(len(row["label"]) for row in rows + ([spend] if spend else []))
-    for row in rows:
-        text.append("\n")
-        fraction = row["percent"] / 100
-        append_meter(
-            text, row["label"].ljust(width), fraction,
-            f"{row['percent']:>3.0f}% used · {max(0.0, 100 - row['percent']):.0f}% left",
-        )
-        text.append(f" · {reset_text(row['resets_at'], now)}", style="dim")
-    if spend:
-        text.append("\n")
-        amount = f"{spend['used']} of {spend['limit']}" if spend["limit"] else f"{spend['used']} spent"
-        append_meter(text, spend["label"].ljust(width), spend["percent"] / 100, f"{spend['percent']:>3.0f}% · {amount}")
-    return text
-
-
-def link_style(row, browser=None, tui=False):
-    """
-    The style that makes a row's text a link. --once emits a plain OSC 8
-    hyperlink (the terminal handles the click), but inside the TUI Textual
-    captures the mouse, so the row carries an @click action meta that routes
-    through app.action_open_link - which is also what honors the panel's
-    browser.
-    """
-    dim = bool(row.get("dim"))
-    if tui:
-        return Style(
-            bold=not dim, dim=dim, underline=True,
-            meta={"@click": f"app.open_link({row['url']!r}, {browser!r})"},
-        )
-    return Style(bold=not dim, dim=dim, link=row["url"])
-
-
-def site_widths(rows):
-    """Column widths shared by every site line of a panel, so the columns line up across the box groups."""
-    return {
-        key: max((len(row.get(key) or "") for row in rows), default=0)
-        for key in ("status", "text", "endpoint", "domain")
-    }
-
-
-def site_line(row, widths, browser=None, tui=False):
-    """
-    One http_checks row, status first like the cron board: the dot, the bare
-    status, the name, the ``ip:port`` it was checked at (plain text), then
-    its domain as the link when that domain points at this box, and curl's
-    reason on a down row.
-    """
-    text = Text(no_wrap=True, overflow="crop")
-    text.append(f"{row['badge']} ", style=row["badge_style"])
-    text.append(row["status"].ljust(widths["status"]), style=row["status_style"])
-    text.append("  " + row["text"].ljust(widths["text"]), style="bold")
-    if widths["endpoint"]:
-        text.append("  " + (row["endpoint"] or "").ljust(widths["endpoint"]), style="dim")
-    if row["domain"]:
-        text.append("  ")
-        # pad outside the link so the underline stops at the domain
-        text.append(row["domain"], style=link_style(row, browser, tui))
-        text.append(" " * (widths["domain"] - len(row["domain"])))
-    if row["reason"]:
-        text.append(f"  {row['reason']}", style="red")
-    return text
-
-
-class SiteTable:
-    """
-    An http_checks panel body: one line per site in config order, columns
-    aligned across the whole panel, and rows carrying a group indented under
-    that header (groups in the order they first appear). A line wider than
-    the panel is cropped rather than wrapped.
-    """
-
-    def __init__(self, rows, browser=None, tui=False):
-        self.rows = rows
-        self.browser = browser
-        self.tui = tui
-
-    def __rich_console__(self, console, options):
-        widths = site_widths(self.rows)
-        groups = list(dict.fromkeys(row.get("group") for row in self.rows))
-        for index, group in enumerate(groups):
-            if group:
-                if index:
-                    yield Text("")
-                yield Text(group, style="bold")
-            for row in self.rows:
-                if row.get("group") == group:
-                    yield site_line(row, widths, self.browser, self.tui)
-
-    def __rich_measure__(self, console, options):
-        widths = site_widths(self.rows)
-        widest = max([site_line(row, widths).cell_len for row in self.rows], default=1)
-        return Measurement(min(widest, options.max_width), options.max_width)
-
-
-def result_renderable(result, browser=None, tui=False, log_link=None, panel_name=None):
-    """
-    Turn a PanelResult into a rich renderable (used by both the TUI and --once).
-
-    Link rows are clickable both ways (see link_style); a row's "meta" goes
-    on its own indented line below, after its check columns when it has
-    them. Rows carrying a group/subgroup are indented under those headers,
-    emitted whenever they change (rows arrive already ordered by group).
-    http_checks rows render as a SiteTable.
-    """
-    if not result.ok:
-        return Text(result.body, style="red")
-    if result.kind == "claude_usage":
-        return claude_usage_renderable(result.body)
-    if result.kind == "sites":
-        return SiteTable(result.body, browser, tui)
-    if result.kind == "ansi":
-        if not result.body:
-            return Text("(no output)", style="dim")
-        text = Text.from_ansi(result.body)
-        if tui and log_link:
-            mark_log_links(text, log_link, panel_name)
-        return text
-    if not result.body:
-        return Text("nothing awaiting review 🎉", style="green")
-    text = Text()
-    group = subgroup = None
-    for index, row in enumerate(result.body):
-        if index:
-            text.append("\n")
-        if row.get("group"):
-            if row["group"] != group:
-                group, subgroup = row["group"], None
-                text.append(f"{group}\n", style="bold")
-            if row.get("subgroup") != subgroup:
-                subgroup = row["subgroup"]
-                text.append(f"  {subgroup}\n", style="italic")
-        text.append_text(link_row(row, "    " if group else "", browser, tui))
-    return text
-
-
-def link_row(row, indent, browser=None, tui=False):
-    """One link row: badge + linked text, then the check columns and meta on the line below."""
-    text = Text()
-    if row.get("badge"):
-        text.append(f"{indent}{row['badge']} ", style=row.get("badge_style", ""))
-    text.append(row["text"], style=link_style(row, browser, tui))
-    if row.get("checks") or row.get("meta"):
-        text.append(f"\n{indent}    ")
-    if row.get("checks"):
-        text.append_text(checks_text(row["checks"]))
-        text.append("   ")
-    if row.get("meta"):
-        text.append(row["meta"], style="dim")
-    if row.get("checks"):
-        text.append_text(checks_tail(row["checks"]))
-    return text
-
-
-# %%
 # TUI #
 
 
-def panel_under_mouse(app, panel_class):
-    """The panel widget the mouse is currently inside, or None."""
+def target_bar(app):
+    """The bar widget under the mouse, else the focused one, else None."""
     try:
         position = app.mouse_position
     except AttributeError:  # no mouse events yet / headless
-        return None
-    for widget in app.query(panel_class):
-        if widget.region.contains(position.x, position.y):
+        position = None
+    # a bar's region runs on past the edge of the scrolled board, so the
+    # mouse has to be on the board too
+    on_board = position is not None and any(board.region.contains(*position) for board in app.query("#board"))
+    for widget in app.query("Bar"):
+        if on_board and widget.region.contains(*position):
             return widget
-    return None
+    return app.focused if app.focused in list(app.query("Bar")) else None
 
 
-def focused_panel(app, panel_class):
-    """The panel widget owning focus (walking up from the focused node), or None."""
-    node = app.focused
-    while node is not None and not isinstance(node, panel_class):
-        node = node.parent
-    return node
+def target_title(app):
+    """What the line of keys calls the target bar: a machine's own name, else with its context. None without one."""
+    widget = target_bar(app)
+    if widget is None:
+        return None
+    context = widget.bar["panels"][0]["_context"].replace("_", " ")
+    return widget.bar["name"] if widget.bar["kind"] == "machine" else f"{context} {widget.bar['name']}"
 
 
 def build_log_tail_screen():
@@ -492,101 +163,171 @@ def build_log_tail_screen():
     return LogTailScreen
 
 
-def build_panel_widget(local_hostname):
-    """
-    Construct the Panel widget class lazily (same reason as build_app:
-    --once and the unit tests never import textual).
-    """
+def build_key_screen():
+    """Construct the key popup class lazily (same reason as build_app)."""
     from textual.app import ComposeResult
-    from textual.containers import Horizontal, Vertical
-    from textual.widgets import Label, ProgressBar, Static
+    from textual.containers import VerticalScroll
+    from textual.screen import ModalScreen
+    from textual.widgets import Static
 
-    class Panel(Vertical):
+    class KeyScreen(ModalScreen):
+        """What the marks, colors and keys mean, over the board. Any of its keys closes it."""
+
+        BINDINGS = [(key, "app.pop_screen", "back to board") for key in ("escape", "question_mark", "q")]
+
+        def compose(self) -> ComposeResult:
+            with VerticalScroll(id="key"):
+                yield Static(Text("\n").join(key_lines()))
+
+    return KeyScreen
+
+
+def needs_retry(result):
+    """Whether a panel's last fetch failed, or was refused and left older numbers standing."""
+    return not result.ok or result.refused
+
+
+def latest_result(earlier, result):
+    """What a panel shows after a fetch: the new result, or its earlier numbers, marked, when the fetch was refused."""
+    if result.refused and earlier and earlier.ok:
+        earlier.refused = True
+        return earlier
+    return result
+
+
+def fetch_note(panel, result):
+    """One line on a panel's last fetch: its name, what came back, when, and how often it polls."""
+    fetched_at = time.strftime("%H:%M:%S", time.localtime(result.fetched_at))
+    again = f"trying again every {RETRY_SECONDS}s" if needs_retry(result) else f"every {panel['interval']}s"
+    return f"{panel['name']} · {result.summary or 'ok'} · {fetched_at} · {again}"
+
+
+def build_bar_widget(local_hostname):
+    """Construct the Bar widget class lazily (same reason as build_app)."""
+    from textual.widgets import Static
+
+    class Bar(Static):
         """
-        One board panel: bordered output area that refetches itself on its own
-        interval (panels poll independently), with a real-time bar at the
-        bottom filling toward the next poll - indeterminate while a fetch is
-        actually in flight. host_stats panels get a stats strip pinned BELOW
-        the (possibly clipped) output scroll region so the meters never
-        scroll out of view; a stats-only panel renders the meters as its
-        body, which reads identically since there is no output above them.
-
-        Panels are focusable (tab / shift+tab cycle them, clicking one
-        focuses it) so the app's single-pane refresh binding has a target
-        when the mouse isn't over any panel.
+        One bar and the rows under it, drawn from whatever its context's
+        results hold for the panels that feed it. Bars are focusable (tab /
+        shift+tab cycle them, clicking one focuses it) so the single-bar
+        refresh has a target when the mouse isn't over any. Resting the mouse
+        on one says which panels feed it and how each went.
         """
 
         can_focus = True
 
-        def __init__(self, panel):
-            super().__init__()
-            self.panel = panel
-            self.border_title = panel["name"]
-            self.deadline = None  # monotonic time of the next scheduled poll; None = fetching
-            self.stats_only = bool(panel.get("host_stats")) and not panel.get("command")
-
-        def compose(self) -> ComposeResult:
-            yield Static("loading…", markup=False, classes="panel-output")
-            if self.panel.get("host_stats") and not self.stats_only:
-                yield Static("", markup=False, classes="panel-stats")
-            with Horizontal(classes="panel-footer"):
-                yield ProgressBar(total=None, show_eta=False, show_percentage=False)
-                yield Label("refreshing…", classes="panel-countdown")
+        def __init__(self, bar, results):
+            super().__init__(markup=False)
+            self.auto_links = False  # links keep the look the rows give them
+            self.bar = bar
+            self.results = results
 
         def on_mount(self):
-            self.refresh_panel()
-            self.set_interval(self.panel["interval"], self.refresh_panel)
-            self.set_interval(1.0, self._tick)
+            self.redraw()
 
-        def refresh_panel(self):
-            self.deadline = None
-            self._fired = time.monotonic()
-            bar = self.query_one(ProgressBar)
-            bar.total = None  # indeterminate pulse while the worker runs
-            self.query_one(".panel-countdown", Label).update("refreshing…")
-            self.run_worker(self._fetch, thread=True, group=self.panel["name"], exclusive=True)
+        # Textual sets has_focus and mouse_hover only after these have run
+        def on_focus(self):
+            self.call_later(self.pointed_at)
 
-        def _fetch(self):
-            result = fetch_panel(self.panel, CREDENTIALS_ROOT, local_hostname)
-            self.app.call_from_thread(self._show, result)
+        def on_blur(self):
+            self.call_later(self.pointed_at)
 
-        def _show(self, result):
-            # a fetch that worked but found a site down is flagged like an
-            # error (red border) while still rendering its rows
-            self.set_class(not result.ok or result.alert, "error")
-            state = result.summary or ("ok" if result.ok else "error")
-            self.border_subtitle = f"{state} · {time.strftime('%H:%M:%S')}"
-            if self.stats_only and result.ok:
-                renderable = stats_renderable(result.stats)
-            else:
-                renderable = result_renderable(
-                    result,
-                    browser=self.panel.get("browser"),
-                    tui=True,
-                    log_link=self.panel.get("log_link"),
-                    panel_name=self.panel["name"],
-                )
-            self.query_one(".panel-output", Static).update(renderable)
-            for stats_widget in self.query(".panel-stats"):
-                stats_widget.update(stats_renderable(result.stats) if result.ok else Text())
-            # the poll timer fires one interval after the previous FIRE, not
-            # after completion - anchor the countdown to fetch start so the
-            # bar reaches full just as the timer actually fires
-            self.deadline = self._fired + self.panel["interval"]
-            bar = self.query_one(ProgressBar)
-            bar.total = self.panel["interval"]
-            bar.progress = 0
+        def on_enter(self):
+            self.call_later(self.pointed_at)
 
-        def _tick(self):
-            if self.deadline is None:
-                return  # fetch in flight - bar is pulsing
-            remaining = max(0, self.deadline - time.monotonic())
-            interval = self.panel["interval"]
-            self.query_one(ProgressBar).progress = interval - remaining
-            minutes, seconds = divmod(int(remaining), 60)
-            self.query_one(".panel-countdown", Label).update(f"next in {minutes}m{seconds:02d}s")
+        def on_leave(self):
+            self.call_later(self.pointed_at)
 
-    return Panel
+        def pointed_at(self):
+            """The mouse or the focus came or went: light up what `u` would refresh, and name it by the keys."""
+            self.redraw()
+            self.app.show_keys()
+
+        def redraw(self):
+            lit = self.has_focus or self.mouse_hover
+            self.update(Lines(lambda width: bar_block(
+                self.bar, self.results, width, tui=True, focused=lit, local_hostname=local_hostname
+            )))
+            self.tooltip = Text("\n".join(
+                fetch_note(panel, self.results[panel["name"]])
+                for panel in self.bar["panels"] if panel["name"] in self.results
+            )) or None
+
+    return Bar
+
+
+def build_context_widget(local_hostname):
+    """Construct the Context widget class lazily (same reason as build_app)."""
+    from textual.app import ComposeResult
+    from textual.containers import Vertical
+    from textual.widgets import Static
+
+    Bar = build_bar_widget(local_hostname)
+
+    class Context(Vertical):
+        """
+        One context: its band, then its bars. Contexts never share a row. It
+        fetches its own panels, each in a worker thread on its own interval,
+        and redraws the bars a panel feeds when that panel comes back. One
+        that failed is tried again after RETRY_SECONDS, not a full interval.
+        """
+
+        def __init__(self, panels):
+            super().__init__()
+            self.panels = panels
+            self.bars = context_bars(panels)
+            self.results = {}  # panel name -> its latest PanelResult
+            self.fetching = set()  # names of the panels being fetched right now
+            self.retrying = set()  # names of the panels with another try on its way
+
+        def compose(self) -> ComposeResult:
+            yield Static(markup=False, classes="band")
+            for bar in self.bars:
+                yield Bar(bar, self.results)
+
+        def on_mount(self):
+            for panel in self.panels:
+                self.refresh_panel(panel)
+                self.set_interval(panel["interval"], partial(self.refresh_panel, panel))
+
+        def refresh_panel(self, panel):
+            self.fetching.add(panel["name"])
+            self.redraw_band()
+            self.run_worker(partial(self._fetch, panel), thread=True, group=panel["name"], exclusive=True)
+
+        def _fetch(self, panel):
+            result = fetch_panel(panel, CREDENTIALS_ROOT, local_hostname)
+            self.app.call_from_thread(self._show, panel, result)
+
+        def _show(self, panel, result):
+            result = latest_result(self.results.get(panel["name"]), result)
+            self.results[panel["name"]] = result
+            if needs_retry(result) and panel["name"] not in self.retrying:
+                self.retrying.add(panel["name"])
+                self.set_timer(RETRY_SECONDS, partial(self._retry, panel))
+            self.fetching.discard(panel["name"])
+            self.redraw_band()
+            for widget in self.query(Bar):
+                if panel in widget.bar["panels"]:
+                    widget.redraw()
+
+        def _retry(self, panel):
+            self.retrying.discard(panel["name"])
+            if needs_retry(self.results[panel["name"]]):
+                self.refresh_panel(panel)
+
+        def redraw_band(self):
+            self.query_one(".band", Static).update(Lines(lambda width: band_lines(
+                self.panels, self.bars, self.results, width, self.fetching
+            )))
+
+    return Context
+
+
+def panels_by_context(panels):
+    """The panels of each context, in config-discovery order (one config's panels are contiguous)."""
+    return [list(group) for _, group in groupby(panels, key=lambda panel: panel["_context"])]
 
 
 def build_app(panels, local_hostname):
@@ -596,55 +337,37 @@ def build_app(panels, local_hostname):
     """
     from readable_utils.design_tokens import terminal_navy_textual_theme
     from textual.app import App, ComposeResult
-    from textual.containers import Vertical, VerticalScroll
-    from textual.widgets import Footer, Header, Static
+    from textual.containers import VerticalScroll
+    from textual.widgets import Static
 
     panels_by_name = {panel["name"]: panel for panel in panels}
     LogTailScreen = build_log_tail_screen()
-    Panel = build_panel_widget(local_hostname)
+    KeyScreen = build_key_screen()
+    Context = build_context_widget(local_hostname)
 
     class StatusBoardApp(App):
         TITLE = "status board"
-
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            # the shared readablecode "terminal navy" palette (same theme
-            # herdstone's TUI registers), so the two boards read as one family
-            self.register_theme(terminal_navy_textual_theme())
-            self.theme = "terminal-navy"
         BINDINGS = [
             ("q", "quit", "quit"),
             ("r", "refresh_all", "refresh all"),
-            ("u", "refresh_pane", "refresh pane"),
+            ("u", "refresh_pane", "refresh one"),
+            ("question_mark", "show_key", "key"),
         ]
         CSS = """
-        .context-group {
-            border: double $secondary;
-            border-title-color: $secondary;
-            border-title-style: bold;
-            border-title-align: left;
+        #keys { height: 1; }
+        #board { height: 1fr; scrollbar-size-vertical: 1; }
+        Context { height: auto; margin-bottom: 1; }
+        Context Static { height: auto; }
+        KeyScreen { align: center middle; }
+        #key {
+            width: 90;
+            max-width: 100%;
             height: auto;
-            margin: 0 1 1 1;
-            padding: 1 1 0 1;
+            max-height: 100%;
+            border: round $primary;
+            background: $surface;
+            padding: 1 2;
         }
-        Panel {
-            border: round $primary 40%;
-            border-title-color: $accent;
-            height: auto;
-            max-height: 30;
-            margin: 0 0 1 0;
-            padding: 0 1;
-        }
-        Panel:hover { border: round $primary; }
-        Panel:focus { border: round $accent; }
-        Panel.error { border: round red; }
-        .panel-output { height: auto; max-height: 26; overflow-y: auto; }
-        .panel-stats { height: auto; margin-top: 1; }
-        .panel-footer { height: 1; margin-top: 1; }
-        .panel-footer ProgressBar { width: 1fr; }
-        .panel-footer Bar { width: 1fr; }
-        .panel-countdown { color: $text-muted; margin-left: 2; }
-        .legend { height: 2; padding: 0 2; }
         LogTailScreen RichLog {
             border: round $primary;
             border-title-color: $accent;
@@ -652,34 +375,52 @@ def build_app(panels, local_hostname):
         }
         """
 
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            # the shared readablecode "terminal navy" palette (same theme
+            # herdstone's TUI registers), so the two boards read as one family
+            self.register_theme(terminal_navy_textual_theme())
+            self.theme = "terminal-navy"
+
         def compose(self) -> ComposeResult:
-            yield Header(show_clock=True)
-            with VerticalScroll():
-                # one bordered box per context, in config-discovery order -
-                # panels from the same statusboard config are contiguous, so
-                # a plain groupby keeps each credentials repo's panels
-                # together under its own labeled rectangle
-                for context, group in groupby(panels, key=lambda p: p["_context"]):
-                    with Vertical(classes="context-group") as box:
-                        box.border_title = f" {context.replace('_', ' ')} "
-                        for panel in group:
-                            yield Panel(panel)
-            yield Static(legend_text(), classes="legend")
-            yield Footer()
+            with VerticalScroll(id="board"):
+                for context_panels in panels_by_context(panels):
+                    yield Context(context_panels)
+            yield Static(markup=False, id="keys")
+
+        def on_mount(self):
+            self.query_one("#keys", Static).auto_links = False
+            self.show_keys()
+            self.set_interval(1.0, self.show_keys)
+
+        def show_keys(self):
+            """Redraw the line of keys, with the time and the bar `u` would refresh right now."""
+            clock, target = time.strftime("%H:%M:%S"), target_title(self)
+            # on the board itself, which may be under a popup or a log
+            self.screen_stack[0].query_one("#keys", Static).update(
+                Lines(lambda width: [key_bar(width, clock, target)])
+            )
 
         def action_refresh_all(self):
-            for widget in self.query(Panel):
-                widget.refresh_panel()
+            for context in self.query(Context):
+                for panel in context.panels:
+                    context.refresh_panel(panel)
 
         def action_refresh_pane(self):
             """
-            Refresh ONE panel, the way `r` refreshes them all: the panel
-            under the mouse wins, else the focused panel (tab cycles focus
-            through panels, and clicking a panel focuses it).
+            Refresh the panels behind ONE bar: the bar under the mouse wins,
+            else the focused one (tab cycles focus through the bars, and
+            clicking one focuses it).
             """
-            target = panel_under_mouse(self, Panel) or focused_panel(self, Panel)
-            if target is not None:
-                target.refresh_panel()
+            target = target_bar(self)
+            if target is None:
+                self.notify("point at a bar, or click it or tab to it, then press u")
+                return
+            for panel in target.bar["panels"]:
+                target.parent.refresh_panel(panel)
+
+        def action_show_key(self):
+            self.push_screen(KeyScreen())
 
         def action_open_link(self, url, browser=None):
             open_link(url, browser)
@@ -699,27 +440,20 @@ def build_app(panels, local_hostname):
 
 def run_once(panels, local_hostname):
     """
-    Fetch every panel concurrently and print a static board in config order
-    (sanity check / headless use) - the herdstone fan-out idea, so the render
-    takes as long as the slowest panel instead of the sum of them.
+    Fetch every panel concurrently and print the same board once (sanity
+    check / headless use) - the herdstone fan-out idea, so it takes as long as
+    the slowest panel instead of the sum of them.
     """
     console = Console()
     with ThreadPoolExecutor(max_workers=min(8, len(panels))) as pool:
-        results = list(pool.map(lambda p: fetch_panel(p, CREDENTIALS_ROOT, local_hostname), panels))
-    last_context = None
-    for panel, result in zip(panels, results):
-        if panel["_context"] != last_context:
-            last_context = panel["_context"]
-            console.rule(f"[bold]══ {last_context.replace('_', ' ')} ══[/bold]", style="cyan", characters="═")
-        state = result.summary or ("ok" if result.ok else "error")
-        healthy = result.ok and not result.alert
-        console.rule(f"[bold]{panel['name']}[/bold] · {state}", style="green" if healthy else "red")
-        if result.body or not (result.ok and panel.get("host_stats")):
-            console.print(result_renderable(result))
-        if result.ok and panel.get("host_stats"):
-            console.print(stats_renderable(result.stats))
-        console.print()
-    console.print(legend_text())
+        fetched = pool.map(lambda panel: fetch_panel(panel, CREDENTIALS_ROOT, local_hostname), panels)
+        results = {panel["name"]: result for panel, result in zip(panels, fetched)}
+    for context_panels in panels_by_context(panels):
+        bars = context_bars(context_panels)
+        lines = band_lines(context_panels, bars, results, console.width)
+        for bar in bars:
+            lines += bar_block(bar, results, console.width, local_hostname=local_hostname)
+        console.print(*lines, sep="\n", end="\n\n")
     return 0
 
 

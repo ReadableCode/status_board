@@ -4,6 +4,7 @@
 import json
 import os
 
+import pytest
 import yaml
 from utils import statusboard_tools, wizard_tools
 
@@ -17,7 +18,7 @@ def make_credentials_repo(root, context, panels=None, hosts=None):
     os.makedirs(repo, exist_ok=True)
     if panels is not None:
         with open(os.path.join(repo, f"{context}_statusboard.yaml"), "w", encoding="utf-8") as file_handle:
-            yaml.safe_dump(panels, file_handle)
+            yaml.safe_dump({"panels": panels}, file_handle)
     if hosts is not None:
         with open(os.path.join(repo, f"{context}_hosts.json"), "w", encoding="utf-8") as file_handle:
             json.dump({"hosts": hosts}, file_handle)
@@ -101,7 +102,7 @@ def test_append_panel_creates_file_then_appends_preserving_content(tmp_path):
         content = file_handle.read()
     assert "# keep me" in content
     loaded = yaml.safe_load(content)
-    assert [panel["name"] for panel in loaded] == ["vm_jobs", "gh"]
+    assert [panel["name"] for panel in loaded["panels"]] == ["vm_jobs", "gh"]
 
 
 def test_append_panel_output_loads_through_the_real_loader(tmp_path):
@@ -121,11 +122,37 @@ def test_append_panel_output_loads_through_the_real_loader(tmp_path):
 def test_append_panel_handles_missing_trailing_newline(tmp_path):
     config_path = os.path.join(str(tmp_path), "statusboard.yaml")
     with open(config_path, "w", encoding="utf-8") as file_handle:
-        file_handle.write("- name: old\n  type: github_prs\n  token_env: T")  # no trailing newline
+        file_handle.write("panels:\n- name: old\n  type: github_prs\n  token_env: T")  # no trailing newline
     wizard_tools.append_panel(config_path, SSH_PANEL)
     with open(config_path, "r", encoding="utf-8") as file_handle:
         loaded = yaml.safe_load(file_handle)
-    assert [panel["name"] for panel in loaded] == ["old", "vm_jobs"]
+    assert [panel["name"] for panel in loaded["panels"]] == ["old", "vm_jobs"]
+
+
+def test_append_panel_matches_an_indented_list(tmp_path):
+    config_path = os.path.join(str(tmp_path), "statusboard.yaml")
+    with open(config_path, "w", encoding="utf-8") as file_handle:
+        file_handle.write('color: "#6ea8fe"\npanels:\n\n  # jobs\n  - name: old\n    type: github_prs\n')
+    wizard_tools.append_panel(config_path, SSH_PANEL)
+    with open(config_path, "r", encoding="utf-8") as file_handle:
+        loaded = yaml.safe_load(file_handle)
+    assert loaded["color"] == "#6ea8fe"
+    assert [panel["name"] for panel in loaded["panels"]] == ["old", "vm_jobs"]
+
+
+@pytest.mark.parametrize("content", [
+    "panels:\n- name: old\n  type: github_prs\ncolor: \"#6ea8fe\"\n",  # the list is not last
+    "- name: old\n  type: github_prs\n",                                 # not a mapping
+    "color: \"#6ea8fe\"\n",                                               # no list at all
+])
+def test_append_panel_refuses_a_file_it_would_break(tmp_path, content):
+    config_path = os.path.join(str(tmp_path), "statusboard.yaml")
+    with open(config_path, "w", encoding="utf-8") as file_handle:
+        file_handle.write(content)
+    with pytest.raises(ValueError, match="add this panel by hand"):
+        wizard_tools.append_panel(config_path, SSH_PANEL)
+    with open(config_path, "r", encoding="utf-8") as file_handle:
+        assert file_handle.read() == content  # untouched
 
 
 # %%

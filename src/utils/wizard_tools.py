@@ -3,6 +3,7 @@
 
 import os
 import re
+import textwrap
 
 import yaml
 from readable_utils.inventory_tools import credentials_context, find_credentials_dirs
@@ -11,6 +12,7 @@ from utils.statusboard_tools import (
     DEFAULT_PROBE_TIMEOUT,
     DEFAULT_SSH_TIMEOUT,
     PANEL_TYPES,
+    VIEWS,
     _validate_panel,
     find_host,
     load_panels,
@@ -22,7 +24,8 @@ from utils.statusboard_tools import (
 # Authoring order for wizard-written panels, so the generated YAML reads like
 # the hand-written examples (name/type first, connection, then behavior).
 FIELD_ORDER = (
-    "name", "type", "host", "jump", "command", "host_stats", "log_link", "alert_pattern", "sites", "max_time",
+    "name", "type", "host", "jump", "machine", "command", "view", "host_stats", "log_link", "alert_pattern",
+    "sites", "max_time",
     "token_env", "search", "workspace", "repos", "username_env", "app_password_env",
     "env_file", "browser", "interval", "timeout", "note",
 )
@@ -83,24 +86,40 @@ def format_panel_yaml(panel):
     return yaml.safe_dump([ordered], sort_keys=False, allow_unicode=True, default_flow_style=False)
 
 
+NEW_CONFIG = """\
+# Status board panels - see the status_board repo README for the schema.
+# color: "#6ea8fe"    # this context's color on the board
+
+panels:
+"""
+
+
 def append_panel(config_path, panel):
     """
-    Append one panel to a statusboard config, creating the file (with a short
-    header comment) when it doesn't exist yet. Appending - rather than
-    re-dumping the whole document - preserves the hand-written formatting and
-    comments of existing configs. Returns the YAML block that was written.
+    Append one panel to a statusboard config's ``panels`` list, creating the
+    file when it doesn't exist yet. Appending - rather than re-dumping the
+    whole document - preserves the hand-written formatting and comments of
+    existing configs, so the list has to be the last thing in the file: any
+    other layout is refused before anything is written. Returns the YAML
+    block that was written.
     """
-    block = format_panel_yaml(panel)
+    existing = NEW_CONFIG
     if os.path.exists(config_path):
         with open(config_path, "r", encoding="utf-8") as file_handle:
             existing = file_handle.read()
-        prefix = "" if not existing or existing.endswith("\n") else "\n"
-        with open(config_path, "a", encoding="utf-8") as file_handle:
-            file_handle.write(f"{prefix}{block}")
-    else:
-        header = "# Status board panels - see the status_board repo README for the schema.\n"
-        with open(config_path, "w", encoding="utf-8") as file_handle:
-            file_handle.write(f"{header}{block}")
+    # the list may sit at the margin or indented under its key
+    item = re.search(r"^panels:.*\n(?:\s*(?:#.*)?\n)*( *)- ", existing, re.MULTILINE)
+    block = textwrap.indent(format_panel_yaml(panel), item.group(1) if item else "")
+    content = existing if existing.endswith("\n") else f"{existing}\n"
+    content += block
+    try:
+        written = (yaml.safe_load(content) or {}).get("panels") or []
+    except (yaml.YAMLError, AttributeError):
+        written = []
+    if not written or written[-1] != panel:
+        raise ValueError(f"{config_path} does not end with its 'panels:' list; add this panel by hand:\n\n{block}")
+    with open(config_path, "w", encoding="utf-8") as file_handle:
+        file_handle.write(content)
     return block
 
 
@@ -153,7 +172,7 @@ def _prompt_ssh_fields(panel, target, credentials_root, console):
     if jump:
         panel["jump"] = jump
     if Confirm.ask(
-        "append host_stats meters (every physical drive, cpu, mem; Linux and macOS hosts)?",
+        "add host_stats meters (every physical drive, cpu, mem; Linux and macOS hosts)?",
         default=False,
         console=console,
     ):
@@ -166,6 +185,12 @@ def _prompt_ssh_fields(panel, target, credentials_root, console):
             command = Prompt.ask("remote command (required without host_stats)", console=console).strip()
     if command:
         panel["command"] = command
+        view = Prompt.ask(
+            "what it prints (text as is, jobs = a cron board, deploys = a deploy report)",
+            choices=list(VIEWS), default="text", console=console,
+        )
+        if view != "text":
+            panel["view"] = view
     timeout = IntPrompt.ask("ssh timeout (seconds)", default=DEFAULT_SSH_TIMEOUT, console=console)
     if timeout != DEFAULT_SSH_TIMEOUT:
         panel["timeout"] = timeout
@@ -173,8 +198,8 @@ def _prompt_ssh_fields(panel, target, credentials_root, console):
         "add a log_link (click an output row to follow its log)?", default=False, console=console
     ):
         panel["log_link"] = _prompt_log_link(console)
-    if panel.get("command") and Confirm.ask(
-        "add an alert_pattern (red border when an output line matches)?", default=False, console=console
+    if panel.get("view") == "jobs" or panel.get("command") and Confirm.ask(
+        "add an alert_pattern (an output line it matches is a problem)?", default=False, console=console
     ):
         panel["alert_pattern"] = _prompt_alert_pattern(console)
 
@@ -183,7 +208,9 @@ def _prompt_alert_pattern(console):
     from rich.prompt import Prompt
 
     while True:
-        pattern = Prompt.ask("alert_pattern (regex matched against each output line)", console=console)
+        pattern = Prompt.ask(
+            "alert_pattern (regex; an output line or job row it matches has failed)", console=console
+        )
         try:
             re.compile(pattern)
             return pattern
@@ -211,9 +238,9 @@ def _prompt_log_link(console):
         console.print("[red]command must contain a {job} placeholder[/red]")
 
 
-def _prompt_site(console, first):
-    """One http_checks site: url (required), optional display name, cert skip and expected codes."""
-    from rich.prompt import Confirm, Prompt
+def _prompt_site(console, first, machine=""):
+    """One http_checks site: url (required), optional display name, app port, cert skip and expected codes."""
+    from rich.prompt import Confirm, IntPrompt, Prompt
 
     while True:
         url = Prompt.ask("site url" + ("" if first else " (empty to stop adding sites)"), default="", console=console)
@@ -227,6 +254,10 @@ def _prompt_site(console, first):
     name = _ask_optional("display name (empty to show the host)", console)
     if name:
         site["name"] = name
+    if machine:
+        port = IntPrompt.ask(f"its own port on {machine} (0 for none)", default=0, console=console)
+        if port:
+            site["port"] = port
     if Confirm.ask("skip certificate verification (self-signed internal host)?", default=False, console=console):
         site["insecure"] = True
     while True:
@@ -244,9 +275,12 @@ def _prompt_site(console, first):
 def _prompt_http_checks_fields(panel, target, credentials_root, console):
     from rich.prompt import IntPrompt
 
+    machine = _ask_optional("machine these sites run on, the bar they go under (empty for none)", console)
+    if machine:
+        panel["machine"] = machine
     panel["sites"] = []
     while True:
-        site = _prompt_site(console, first=not panel["sites"])
+        site = _prompt_site(console, first=not panel["sites"], machine=machine)
         if site is None:
             break
         panel["sites"].append(site)
@@ -389,7 +423,11 @@ def run_wizard(credentials_root, repo_root=None):
     if not Confirm.ask("write it?", default=True, console=console):
         console.print("nothing written")
         return 1
-    append_panel(target["path"], panel)
+    try:
+        append_panel(target["path"], panel)
+    except ValueError as error:
+        console.print(str(error), style="red", markup=False)
+        return 1
     console.print("\n[green]written[/green] - the board loads it on next launch")
     if any(key.endswith("_env") for key in panel):
         console.print(

@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.10"
 resolution-markers = [
     "python_full_version >= '3.15' and sys_platform == 'win32'",
@@ -952,8 +952,8 @@ wheels = [
 
 [[package]]
 name = "readable-utils"
-version = "0.3.5"
-source = { git = "https://github.com/ReadableCode/readable_utils.git?tag=v0.3.5#c7cc5ae3b84f0787eb835c20bb6695d7832b64be" }
+version = "0.3.7"
+source = { git = "https://github.com/ReadableCode/readable_utils.git?tag=v0.3.7#d6fc41b5548e9873a99e7ded88a3a783f5d1ccfe" }
 dependencies = [
     { name = "pandas", version = "2.3.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "pandas", version = "3.0.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
@@ -1022,7 +1022,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "pyyaml", specifier = ">=6.0.2" },
-    { name = "readable-utils", git = "https://github.com/ReadableCode/readable_utils.git?tag=v0.3.5" },
+    { name = "readable-utils", git = "https://github.com/ReadableCode/readable_utils.git?tag=v0.3.7" },
     { name = "requests", specifier = ">=2.32.3" },
     { name = "rich", specifier = ">=13.0.0" },
     { name = "textual", specifier = ">=1.0.0" },

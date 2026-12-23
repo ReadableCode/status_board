@@ -2,6 +2,7 @@
 # Imports #
 
 import json
+import re
 import sys
 from datetime import datetime, timedelta, timezone
 
@@ -146,6 +147,20 @@ def test_subscription_report_returns_the_usage_response(monkeypatch):
     assert seen == {"auth": "Bearer t", "beta": claude_usage_probe.OAUTH_BETA_HEADER}
 
 
+@pytest.mark.parametrize("code, refused, reason", [
+    (429, True, "too many requests"), (401, False, "token rejected"), (500, False, "HTTP 500"),
+])
+def test_subscription_report_tells_a_refused_read_from_a_bad_login(monkeypatch, code, refused, reason):
+    monkeypatch.setattr(claude_usage_probe, "load_oauth", lambda: {"accessToken": "t"})
+
+    def fake_urlopen(request, timeout):
+        raise claude_usage_probe.urllib.error.HTTPError(request.full_url, code, "no", {}, None)
+
+    monkeypatch.setattr(claude_usage_probe.urllib.request, "urlopen", fake_urlopen)
+    report = claude_usage_probe.subscription_report(NOW.timestamp())
+    assert report["refused"] is refused and reason in report["error"]
+
+
 # %%
 # Probe: bedrock tally #
 
@@ -205,7 +220,7 @@ def test_claude_spend_only_when_enabled():
                          "used": {"amount_minor": 1200, "currency": "USD", "exponent": 2},
                          "limit": {"amount_minor": 10000, "currency": "USD", "exponent": 2}}}
     assert statusboard_tools.claude_spend(enabled) == {
-        "label": "credits", "percent": 12.0, "used": "12.00 USD", "limit": "100.00 USD",
+        "label": "credits", "percent": 12.0, "used": "$12", "limit": "$100",
     }
 
 
@@ -272,6 +287,9 @@ def test_fetch_surfaces_the_probe_error_with_plan_and_host(tmp_path, monkeypatch
                                            str(tmp_path))
     assert not result.ok
     assert result.body == "enterprise on laptop: no claude.ai login on this host - run `claude` and log in"
+    assert not result.refused
+    report.update(refused=True)
+    assert statusboard_tools.fetch_claude_usage({"name": "c", "_base_dir": str(tmp_path)}, str(tmp_path)).refused
 
 
 def test_fetch_chain_failure_is_an_error(tmp_path, monkeypatch):
@@ -282,14 +300,15 @@ def test_fetch_chain_failure_is_an_error(tmp_path, monkeypatch):
                                           returncode=255),
     )
     result = statusboard_tools.fetch_panel(panel, str(tmp_path), local_hostname="OTHERBOX")
-    assert not result.ok and "No route to host" in result.body
+    assert result.body.endswith(" failed: ssh: connect to host 10.0.0.5 port 22: No route to host")
+    assert result.body.startswith("ssh to ") and not result.refused
 
 
 def test_claude_usage_jump_needs_a_host(tmp_path):
     config = tmp_path / "acme_credentials"
     config.mkdir()
     path = config / "acme_statusboard.yaml"
-    path.write_text("- name: c\n  type: claude_usage\n  jump: sshbox\n")
+    path.write_text("panels:\n- name: c\n  type: claude_usage\n  jump: sshbox\n")
     with pytest.raises(ValueError, match="jump needs a host"):
         statusboard_tools.load_panels(str(tmp_path), config_path=str(path))
 
@@ -298,36 +317,50 @@ def test_claude_usage_jump_needs_a_host(tmp_path):
 # Board: rendering #
 
 
-def test_render_subscription_meters_with_left_and_reset():
-    from src.status_board import claude_usage_renderable
+def test_subscription_bar_meters_each_limit_with_its_reset():
+    from utils.render_tools import claude_parts
 
-    lines = claude_usage_renderable(SUBSCRIPTION_REPORT, now=NOW).plain.splitlines()
-    assert lines[0] == "claude.ai max 20x · on homebox"
-    assert lines[1].startswith("session      ▕")
-    assert "  2% used · 98% left · resets " in lines[1] and "(in 3h 59m)" in lines[1]
-    assert lines[3].startswith("weekly Fable ▕") and "77% used · 23% left" in lines[3]
-    assert "(in 19h 59m)" in lines[3]
-
-
-def test_render_bedrock_token_tally():
-    from src.status_board import claude_usage_renderable
-
-    lines = claude_usage_renderable(BEDROCK_REPORT).plain.splitlines()
-    assert lines[0] == "bedrock · us.anthropic.claude-opus-5-5 · us-east-1 · on laptop"
-    assert lines[1] == "pay per token: no allowance, nothing resets"
-    assert lines[2] == "today      36 turns · 16.5k out · 74 in · 7.2M cache read · 841k cache write"
-    assert lines[3] == "7 days   1473 turns · 907k out · 3.0k in · 365M cache read · 17.1M cache write"
+    about, pieces = claude_parts(SUBSCRIPTION_REPORT, now=NOW)
+    assert about == "max 20x"  # the limits reset at different times, so each says its own
+    session, weekly, scoped = [piece.plain for piece in pieces]
+    assert re.fullmatch(r"session █░{9}   2% resets \d\d:\d\d", session)
+    assert weekly.startswith("weekly █")
+    assert re.fullmatch(r"weekly Fable █{8}░░  77% resets .+", scoped)
 
 
-def test_reset_text_names_the_day_beyond_today():
-    from src.status_board import reset_text
+def test_subscription_bar_says_a_shared_reset_once():
+    from utils.render_tools import claude_parts
 
-    assert reset_text(None) == "no reset scheduled"
-    assert reset_text(NOW - timedelta(minutes=1), now=NOW) == "resetting now"
-    assert reset_text(NOW + timedelta(days=3, hours=2), now=NOW).endswith("(in 3d 2h)")
-    later = reset_text(NOW + timedelta(days=3, hours=2), now=NOW)
-    local = (NOW + timedelta(days=3, hours=2)).astimezone()
-    assert later.startswith(f"resets {local.strftime('%a %H:%M')}")
+    limits = [dict(limit, resets_at=(NOW + timedelta(days=2)).isoformat())
+              for limit in SUBSCRIPTION_REPORT["usage"]["limits"]]
+    report = dict(SUBSCRIPTION_REPORT, usage={"limits": limits, "spend": {
+        "enabled": True, "percent": 9.75, "used": {"amount_minor": 1950, "currency": "USD", "exponent": 2},
+        "limit": {"amount_minor": 20000, "currency": "USD", "exponent": 2}}})
+    about, pieces = claude_parts(report, now=NOW)
+    assert re.fullmatch(r"max 20x · resets \w{3} \d\d:\d\d", about)
+    assert not any("resets" in piece.plain for piece in pieces)
+    assert pieces[-1].plain == "credits █░░░░░░░░░  10%  $19.50 of $200"
+
+
+def test_bedrock_bar_shows_the_token_tally():
+    from utils.render_tools import claude_parts
+
+    about, pieces = claude_parts(BEDROCK_REPORT)
+    assert about == "bedrock on laptop"
+    assert [piece.plain for piece in pieces] == [
+        "us.anthropic.claude-opus-5-5 · us-east-1",
+        "today 16.5k out · 36 turns · 74 in · 7.2M cache read · 841k cache write",
+        "7 days 907k out · 1473 turns · 3.0k in · 365M cache read · 17.1M cache write",
+    ]
+
+
+def test_reset_time_names_the_day_beyond_today():
+    from utils.render_tools import reset_time
+
+    assert reset_time(None) == ""
+    assert reset_time(NOW - timedelta(minutes=1), now=NOW) == "now"
+    for ahead, pattern in ((timedelta(days=3, hours=2), "%a %H:%M"), (timedelta(days=9), "%a %m-%d %H:%M")):
+        assert reset_time(NOW + ahead, now=NOW) == (NOW + ahead).astimezone().strftime(pattern)
 
 
 # %%

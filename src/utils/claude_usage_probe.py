@@ -125,7 +125,12 @@ def subscription_report(now):
         with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT) as response:
             report["usage"] = json.load(response)
     except urllib.error.HTTPError as error:
-        hint = " (token rejected - claude refreshes it on next use here)" if error.code in (401, 403) else ""
+        report["refused"] = error.code == 429  # the login itself is fine, it was read too often
+        hint = {
+            401: " (token rejected - claude refreshes it on next use here)",
+            403: " (token rejected - claude refreshes it on next use here)",
+            429: " (too many requests for this login - everything that reads its usage shares one allowance)",
+        }.get(error.code, "")
         report["error"] = f"usage endpoint returned HTTP {error.code}{hint}"
     except (urllib.error.URLError, TimeoutError) as error:
         report["error"] = f"usage endpoint unreachable: {getattr(error, 'reason', error)}"
