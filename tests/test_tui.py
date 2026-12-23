@@ -280,3 +280,30 @@ def test_one_shot_print_draws_the_same_board(monkeypatch, capsys):
 
 
 # %%
+# The log pane #
+
+
+def test_the_log_pane_connects_again_when_the_tunnel_is_garbled(tmp_path, monkeypatch):
+    from textual.widgets import RichLog
+    from src import status_board
+
+    monkeypatch.setattr(status_board, "fetch_panel", fake_fetch_factory([]))
+    mark = tmp_path / "opened"
+    script = (
+        f"if [ -e {mark} ]; then echo the log; else touch {mark}; "
+        "echo 'banner exchange: Connection to UNKNOWN port 65535: invalid format'; exit 255; fi"
+    )
+
+    async def scenario():
+        app = status_board.build_app(make_panels(), "TESTHOST")()
+        async with app.run_test() as pilot:
+            await app.push_screen(status_board.build_log_tail_screen()("one", ["sh", "-c", script]))
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            return [line.text for line in app.screen.query_one(RichLog).lines]
+
+    lines = asyncio.run(scenario())
+    assert lines[-1].strip() == "the log"
+
+
+# %%

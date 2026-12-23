@@ -220,6 +220,9 @@ Requirements: non-interactive key auth to every hop (connections use
 `BatchMode=yes`, so a password prompt means instant failure), and
 `AllowTcpForwarding` enabled on the jump host's sshd (the default; needed
 because `-J` tunnels through it; this works on Windows OpenSSH Server too).
+A Windows jump host now and then loses the first packet of a tunnel it opens,
+and ssh stops at `banner exchange: ... invalid format` before it has logged in.
+The board connects again at once, up to three times, before it shows the error.
 
 #### `view`: how the output is read
 

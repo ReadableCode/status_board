@@ -1376,6 +1376,41 @@ def test_a_failed_command_says_which_machine_and_whether_ssh_got_there(tmp_path,
     assert not result.ok and result.body == body.format(vm=vm)
 
 
+GARBLED = "banner exchange: Connection to UNKNOWN port 65535: invalid format\r\n"
+UNREACHABLE = "kex_exchange_identification: Connection closed by remote host\r\n"
+
+
+@pytest.mark.parametrize("failures, tries, ok", [
+    ([GARBLED], 2, True),
+    ([GARBLED, GARBLED], 3, True),
+    ([GARBLED] * 5, 3, False),
+    ([UNREACHABLE] * 5, 1, False),  # only the garbled tunnel is worth another try
+])
+@pytest.mark.parametrize("panel, output, fetch", [
+    (SSH_PANEL, "job rows\n", statusboard_tools.fetch_ssh_command),
+    (dict(SITES_PANEL, host="sshvm", jump="LAPTOP-1"), REMOTE_OUTPUT, statusboard_tools.fetch_http_checks),
+])
+def test_a_garbled_tunnel_is_opened_again_at_once(tmp_path, monkeypatch, panel, output, fetch, failures, tries, ok):
+    repo = make_credentials_repo(tmp_path, "acme", hosts=ACME_HOSTS)
+    calls, left = [], list(failures)
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        completed = make_fake_run("" if left else output, returncode=255 if left else 0)()
+        completed.stderr = left.pop(0) if left else ""
+        return completed
+
+    monkeypatch.setattr(statusboard_tools.subprocess, "run", fake_run)
+    result = fetch(dict(panel, _base_dir=repo), str(tmp_path), local_hostname="OTHERBOX")
+    assert (len(calls), result.ok) == (tries, ok)
+    assert ok or failures[0].strip() in result.body
+
+
+def test_a_command_that_ran_is_never_run_twice():
+    assert not statusboard_tools.tunnel_garbled(0, GARBLED)
+    assert not statusboard_tools.tunnel_garbled(255, "client_loop: send disconnect: Broken pipe")
+
+
 def test_fetch_http_checks_local_runs_curl_per_site(tmp_path, monkeypatch):
     panel = dict(SITES_PANEL, _base_dir=str(tmp_path))
     calls = []

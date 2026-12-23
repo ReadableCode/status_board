@@ -49,6 +49,7 @@ DEFAULT_INTERVALS = {
     "ssh_command": 300, "github_prs": 180, "bitbucket_prs": 180, "http_checks": 120, "claude_usage": 300,
 }
 DEFAULT_SSH_TIMEOUT = 60
+SSH_TRIES = 3  # how often one fetch connects when the tunnel comes up garbled, see tunnel_garbled
 DEFAULT_HTTP_TIMEOUT = 30
 # http_checks: per-site curl --max-time (seconds), overridable per panel
 DEFAULT_PROBE_TIMEOUT = 10
@@ -535,6 +536,32 @@ def ssh_route(panel, credentials_root):
     return " through ".join(find_host(token, panel["_base_dir"], credentials_root)["name"] for token in tokens)
 
 
+def tunnel_garbled(returncode, output):
+    """
+    Whether ssh gave up on a garbled greeting. A Windows jump host now and
+    then loses the first packet of a tunnel it has just opened, the line where
+    the machine behind it says which ssh it speaks, so ssh reads the next
+    packet as that line and quits. It has not logged in yet, so the command
+    has not run.
+    """
+    return returncode == 255 and "banner exchange" in output and "invalid format" in output
+
+
+def run_ssh(argv, **kwargs):
+    """Run a panel's argv and capture its output, connecting again at once when the tunnel came up garbled."""
+    for _ in range(SSH_TRIES):
+        completed = subprocess.run(
+            # Explicit utf-8, not text=True: the remote output is utf-8 (the
+            # board glyphs), and on Windows text mode decodes with the ANSI
+            # codepage - the decode error kills subprocess's reader thread and
+            # stdout comes back None even on a successful run.
+            argv, capture_output=True, encoding="utf-8", errors="replace", **kwargs,
+        )
+        if not tunnel_garbled(completed.returncode, completed.stderr):
+            break
+    return completed
+
+
 def ssh_failure(panel, credentials_root, completed):
     """Why a panel's command brought nothing back: ssh never got there (it exits 255 itself) or the command failed."""
     route = ssh_route(panel, credentials_root)
@@ -549,18 +576,7 @@ def fetch_ssh_command(panel, credentials_root, local_hostname=""):
     argv = build_ssh_argv(panel, credentials_root, local_hostname)
     timeout = panel.get("timeout", DEFAULT_SSH_TIMEOUT)
     try:
-        completed = subprocess.run(
-            # Explicit utf-8, not text=True: the remote output is utf-8 (the
-            # board glyphs), and on Windows text mode decodes with the ANSI
-            # codepage - the decode error kills subprocess's reader thread and
-            # stdout comes back None even on a successful run.
-            argv,
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            stdin=subprocess.DEVNULL,
-        )
+        completed = run_ssh(argv, timeout=timeout, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         return PanelResult.error(f"ssh to {ssh_route(panel, credentials_root)} timed out after {timeout}s")
     except FileNotFoundError:
@@ -863,10 +879,7 @@ def fetch_http_checks(panel, credentials_root, local_hostname=""):
     else:
         timeout = panel.get("timeout", DEFAULT_SSH_TIMEOUT)
         try:
-            completed = subprocess.run(
-                argv, capture_output=True, encoding="utf-8", errors="replace",
-                timeout=timeout, stdin=subprocess.DEVNULL,
-            )
+            completed = run_ssh(argv, timeout=timeout, stdin=subprocess.DEVNULL)
         except subprocess.TimeoutExpired:
             return PanelResult.error(f"ssh to {ssh_route(panel, credentials_root)} timed out after {timeout}s")
         except FileNotFoundError:
@@ -902,9 +915,7 @@ def run_claude_usage_probe(panel, credentials_root, local_hostname=""):
         script = file_handle.read()
     timeout = panel.get("timeout", DEFAULT_SSH_TIMEOUT)
     try:
-        completed = subprocess.run(
-            argv, input=script, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout,
-        )
+        completed = run_ssh(argv, input=script, timeout=timeout)
     except subprocess.TimeoutExpired:
         where = f"ssh to {ssh_route(panel, credentials_root)}" if argv[0] == "ssh" else "the usage probe"
         return None, f"{where} timed out after {timeout}s"

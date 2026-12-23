@@ -18,7 +18,13 @@ from rich.console import Console
 from rich.text import Text
 from utils.board_tools import context_bars
 from utils.render_tools import Lines, band_lines, bar_block, key_bar, key_lines
-from utils.statusboard_tools import build_ssh_argv, fetch_panel, load_panels
+from utils.statusboard_tools import (
+    SSH_TRIES,
+    build_ssh_argv,
+    fetch_panel,
+    load_panels,
+    tunnel_garbled,
+)
 
 # %%
 # Variables #
@@ -138,17 +144,21 @@ def build_log_tail_screen():
                 self.app.call_from_thread(log.write, line)
 
             try:
-                self.process = subprocess.Popen(
-                    self.argv,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    stdin=subprocess.DEVNULL,
-                    encoding="utf-8",  # remote logs are utf-8; Windows text mode would decode as cp1252
-                    errors="replace",
-                )
-                for line in self.process.stdout:
-                    write(Text.from_ansi(line.rstrip("\n")))
-                code = self.process.wait()
+                for _ in range(SSH_TRIES):
+                    self.process = subprocess.Popen(
+                        self.argv,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        stdin=subprocess.DEVNULL,
+                        encoding="utf-8",  # remote logs are utf-8; Windows text mode would decode as cp1252
+                        errors="replace",
+                    )
+                    line = ""
+                    for line in self.process.stdout:
+                        write(Text.from_ansi(line.rstrip("\n")))
+                    code = self.process.wait()
+                    if not tunnel_garbled(code, line) or not self.is_attached:
+                        break
                 if code != 0:
                     write(Text(f"[stream exited {code}]", style="red"))
             except FileNotFoundError:
